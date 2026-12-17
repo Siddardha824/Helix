@@ -1,0 +1,38 @@
+[Unit]
+Description=Helix Linux System Assistant
+After=local-fs.target systemd-journald.service
+RequiresMountsFor=/home/bsr/Projects/Helix
+
+[Service]
+Type=simple
+
+User=bsr
+Group=bsr
+SupplementaryGroups=systemd-journal
+
+WorkingDirectory=/home/bsr/Projects/Helix
+
+Environment=HOME=/home/bsr
+Environment=PYTHONPATH=/home/bsr/Projects/Helix/src
+Environment=HELIX_LOG_LEVEL=INFO
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/home/bsr/Projects/Helix/.venv/bin/python -m helix.daemon.main
+
+Restart=on-failure
+RestartSec=5
+
+KillSignal=SIGTERM
+TimeoutStopSec=40
+
+UMask=0077
+
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
