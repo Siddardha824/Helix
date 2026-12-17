@@ -25,6 +25,7 @@ dist/
 wheels/
 
 # Local configuration and runtime data
+.vscode/
 .env
 .env.*
 *.db
