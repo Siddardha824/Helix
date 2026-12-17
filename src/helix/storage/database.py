@@ -1,0 +1,359 @@
+
+import base64
+import json
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any, Iterable
+
+from helix.core.events import SystemEvent
+
+
+def _json_default(value: Any) -> Any:
+    """Serialize values that JSON does not support natively."""
+
+    if isinstance(value, bytes):
+        return {
+            "__helix_bytes_base64__": base64.b64encode(value).decode("ascii")
+        }
+
+    raise TypeError(
+        f"Unsupported value in event metadata: {type(value).__name__}"
+    )
+
+
+def _json_object_hook(value: dict[str, Any]) -> Any:
+    """Restore byte values serialized by _json_default."""
+
+    encoded = value.get("__helix_bytes_base64__")
+
+    if len(value) == 1 and isinstance(encoded, str):
+        return base64.b64decode(encoded)
+
+    return value
+
+
+class Database:
+    """Persistent SQLite storage for Helix system events."""
+
+    SCHEMA_VERSION = 1
+
+    _INSERT_EVENT = """
+        INSERT INTO events (
+            source,
+            event_type,
+            timestamp_us,
+            message,
+            priority,
+            boot_id,
+            hostname,
+            pid,
+            uid,
+            gid,
+            comm,
+            exe,
+            unit,
+            journal_cursor,
+            raw_fields_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+
+    def __init__(self, database_path: str | Path) -> None:
+        self.database_path = str(database_path)
+        self._lock = threading.RLock()
+
+        if self.database_path != ":memory:":
+            Path(self.database_path).parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+        self._connection = sqlite3.connect(
+            self.database_path,
+            timeout=10.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+
+        self._connection.row_factory = sqlite3.Row
+
+        with self._lock:
+            self._connection.execute("PRAGMA foreign_keys = ON")
+            self._connection.execute("PRAGMA busy_timeout = 10000")
+
+            if self.database_path != ":memory:":
+                self._connection.execute("PRAGMA journal_mode = WAL")
+                self._connection.execute("PRAGMA synchronous = NORMAL")
+
+            self.initialize()
+
+    def initialize(self) -> None:
+        """Create the initial database schema."""
+
+        with self._lock:
+            version = self._connection.execute(
+                "PRAGMA user_version"
+            ).fetchone()[0]
+
+            if version > self.SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Database schema version {version} is newer than "
+                    f"supported version {self.SCHEMA_VERSION}"
+                )
+
+            self._connection.executescript(
+                """
+                BEGIN IMMEDIATE;
+
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+                    source TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    timestamp_us INTEGER NOT NULL
+                        CHECK (timestamp_us >= 0),
+
+                    message TEXT NOT NULL,
+                    priority INTEGER
+                        CHECK (
+                            priority IS NULL
+                            OR priority BETWEEN 0 AND 7
+                        ),
+
+                    boot_id TEXT,
+                    hostname TEXT,
+
+                    pid INTEGER,
+                    uid INTEGER,
+                    gid INTEGER,
+
+                    comm TEXT,
+                    exe TEXT,
+                    unit TEXT,
+
+                    journal_cursor TEXT,
+
+                    raw_fields_json TEXT NOT NULL DEFAULT '{}'
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS
+                    idx_events_source_cursor
+                ON events(source, journal_cursor)
+                WHERE journal_cursor IS NOT NULL;
+
+                CREATE INDEX IF NOT EXISTS
+                    idx_events_timestamp
+                ON events(timestamp_us);
+
+                CREATE INDEX IF NOT EXISTS
+                    idx_events_source
+                ON events(source);
+
+                CREATE TABLE IF NOT EXISTS collector_state (
+                    collector_name TEXT PRIMARY KEY,
+                    last_cursor TEXT NOT NULL,
+                    updated_at_us INTEGER NOT NULL
+                );
+
+                PRAGMA user_version = 1;
+
+                COMMIT;
+                """
+            )
+
+    @staticmethod
+    def _event_values(event: SystemEvent) -> tuple[Any, ...]:
+        """Convert an event into values suitable for SQLite insertion."""
+
+        raw_fields_json = json.dumps(
+            event.raw_fields,
+            default=_json_default,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+        return (
+            event.source,
+            event.event_type,
+            event.timestamp_us,
+            event.message,
+            event.priority,
+            event.boot_id,
+            event.hostname,
+            event.pid,
+            event.uid,
+            event.gid,
+            event.comm,
+            event.exe,
+            event.unit,
+            event.journal_cursor,
+            raw_fields_json,
+        )
+
+    def store_event(self, event: SystemEvent) -> bool:
+        """
+        Store one event.
+
+        Returns True if inserted, or False if its journal cursor
+        already exists.
+        """
+
+        return self.store_events([event]) == 1
+
+    def store_events(self, events: Iterable[SystemEvent]) -> int:
+        """
+        Store multiple events in one atomic transaction.
+
+        Returns the number of newly inserted events.
+
+        Duplicate journal cursors are ignored. Any other failure
+        rolls back the complete batch, including checkpoint changes.
+
+        Events should be supplied in journal order.
+        """
+
+        # Prepare and serialize before opening the transaction.
+        # A serialization error therefore cannot leave a partial batch.
+        prepared = [
+            (event, self._event_values(event))
+            for event in events
+        ]
+
+        if not prepared:
+            return 0
+
+        inserted_count = 0
+        last_inserted_event: SystemEvent | None = None
+
+        with self._lock:
+            connection = self._connection
+            connection.execute("BEGIN IMMEDIATE")
+
+            try:
+                for event, values in prepared:
+                    try:
+                        connection.execute(
+                            self._INSERT_EVENT,
+                            values,
+                        )
+
+                    except sqlite3.IntegrityError:
+                        # Only ignore a conflict if this exact journal
+                        # cursor already exists for this event source.
+                        if event.journal_cursor is None:
+                            raise
+
+                        existing = connection.execute(
+                            """
+                            SELECT 1
+                            FROM events
+                            WHERE source = ?
+                              AND journal_cursor = ?
+                            """,
+                            (
+                                event.source,
+                                event.journal_cursor,
+                            ),
+                        ).fetchone()
+
+                        if existing is None:
+                            raise
+
+                        continue
+
+                    inserted_count += 1
+
+                    if event.journal_cursor is not None:
+                        last_inserted_event = event
+
+                # Update the checkpoint once, after all inserts.
+                # It is committed atomically with the batch.
+                if last_inserted_event is not None:
+                    connection.execute(
+                        """
+                        INSERT INTO collector_state (
+                            collector_name,
+                            last_cursor,
+                            updated_at_us
+                        )
+                        VALUES (?, ?, ?)
+
+                        ON CONFLICT(collector_name)
+                        DO UPDATE SET
+                            last_cursor = excluded.last_cursor,
+                            updated_at_us = excluded.updated_at_us
+                        """,
+                        (
+                            last_inserted_event.source,
+                            last_inserted_event.journal_cursor,
+                            time.time_ns() // 1000,
+                        ),
+                    )
+
+                connection.execute("COMMIT")
+                return inserted_count
+
+            except Exception:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+    def get_last_cursor(self, collector_name: str) -> str | None:
+        """Return the last committed cursor for a collector."""
+
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT last_cursor
+                FROM collector_state
+                WHERE collector_name = ?
+                """,
+                (collector_name,),
+            ).fetchone()
+
+            return row["last_cursor"] if row else None
+
+    def get_event_count(self) -> int:
+        """Return the total number of stored events."""
+
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT COUNT(*) AS count FROM events"
+            ).fetchone()
+
+            return row["count"]
+
+    def get_event(self, event_id: int) -> dict[str, Any] | None:
+        """Retrieve an event by its database ID."""
+
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM events WHERE id = ?",
+                (event_id,),
+            ).fetchone()
+
+            if row is None:
+                return None
+
+            event = dict(row)
+
+            event["raw_fields"] = json.loads(
+                event.pop("raw_fields_json"),
+                object_hook=_json_object_hook,
+            )
+
+            return event
+
+    def close(self) -> None:
+        """Close the database connection."""
+
+        with self._lock:
+            self._connection.close()
+
+    def __enter__(self) -> "Database":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
