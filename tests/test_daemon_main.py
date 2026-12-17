@@ -1,0 +1,151 @@
+
+import logging
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from helix.daemon.main import (
+    configure_logging,
+    get_database_path,
+    main,
+)
+
+
+class DatabasePathTests(unittest.TestCase):
+
+    def test_default_database_path(self):
+        path = get_database_path({})
+
+        self.assertEqual(
+            path,
+            Path.home() / ".local" / "share" / "helix" / "helix.db",
+        )
+
+    def test_xdg_data_home_is_respected(self):
+        path = get_database_path({
+            "XDG_DATA_HOME": "/tmp/test-data",
+        })
+
+        self.assertEqual(
+            path,
+            Path("/tmp/test-data/helix/helix.db"),
+        )
+
+    def test_custom_database_path_is_respected(self):
+        path = get_database_path({
+            "HELIX_DATABASE_PATH": "/tmp/custom/helix.db",
+            "XDG_DATA_HOME": "/tmp/ignored",
+        })
+
+        self.assertEqual(
+            path,
+            Path("/tmp/custom/helix.db"),
+        )
+
+    def test_custom_database_path_expands_home(self):
+        path = get_database_path({
+            "HELIX_DATABASE_PATH": "~/helix.db",
+        })
+
+        self.assertEqual(
+            path,
+            Path.home() / "helix.db",
+        )
+
+
+class LoggingConfigurationTests(unittest.TestCase):
+
+    def test_default_log_level(self):
+        with patch("helix.daemon.main.logging.basicConfig") as mock_config:
+            configure_logging({})
+
+        self.assertEqual(
+            mock_config.call_args.kwargs["level"],
+            logging.INFO,
+        )
+
+    def test_custom_log_level(self):
+        with patch("helix.daemon.main.logging.basicConfig") as mock_config:
+            configure_logging({
+                "HELIX_LOG_LEVEL": "debug",
+            })
+
+        self.assertEqual(
+            mock_config.call_args.kwargs["level"],
+            logging.DEBUG,
+        )
+
+    def test_invalid_log_level_raises(self):
+        with self.assertRaises(ValueError):
+            configure_logging({
+                "HELIX_LOG_LEVEL": "INVALID",
+            })
+
+
+class DaemonMainTests(unittest.TestCase):
+
+    @patch("helix.daemon.main.DaemonSupervisor")
+    @patch("helix.daemon.main.configure_logging")
+    @patch("helix.daemon.main.get_database_path")
+    def test_successful_startup_and_shutdown(
+        self,
+        mock_get_path,
+        mock_configure_logging,
+        mock_supervisor_class,
+    ):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "data" / "helix.db"
+            mock_get_path.return_value = database_path
+
+            supervisor = MagicMock()
+            mock_supervisor_class.return_value = supervisor
+
+            result = main()
+
+            self.assertEqual(result, 0)
+            self.assertTrue(database_path.parent.is_dir())
+
+            mock_supervisor_class.assert_called_once()
+            supervisor.run.assert_called_once()
+
+    @patch("helix.daemon.main.configure_logging")
+    def test_invalid_configuration_returns_two(
+        self,
+        mock_configure_logging,
+    ):
+        mock_configure_logging.side_effect = ValueError(
+            "Invalid log level"
+        )
+
+        result = main()
+
+        self.assertEqual(result, 2)
+
+    @patch("helix.daemon.main.DaemonSupervisor")
+    @patch("helix.daemon.main.configure_logging")
+    @patch("helix.daemon.main.get_database_path")
+    def test_runtime_failure_returns_one(
+        self,
+        mock_get_path,
+        mock_configure_logging,
+        mock_supervisor_class,
+    ):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            mock_get_path.return_value = (
+                Path(temp_dir) / "helix.db"
+            )
+
+            supervisor = MagicMock()
+            supervisor.run.side_effect = RuntimeError(
+                "Startup failed"
+            )
+            mock_supervisor_class.return_value = supervisor
+
+            result = main()
+
+        self.assertEqual(result, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
