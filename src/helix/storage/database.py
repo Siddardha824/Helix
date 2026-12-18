@@ -37,7 +37,7 @@ def _json_object_hook(value: dict[str, Any]) -> Any:
 class Database:
     """Persistent SQLite storage for Helix system events."""
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     _INSERT_EVENT = """
         INSERT INTO events (
@@ -86,11 +86,12 @@ class Database:
             if self.database_path != ":memory:":
                 self._connection.execute("PRAGMA journal_mode = WAL")
                 self._connection.execute("PRAGMA synchronous = NORMAL")
+                self._connection.execute("PRAGMA auto_vacuum = INCREMENTAL")
 
             self.initialize()
 
     def initialize(self) -> None:
-        """Create the initial database schema."""
+        """Create or migrate the database schema to SCHEMA_VERSION."""
 
         with self._lock:
             version = self._connection.execute(
@@ -103,65 +104,158 @@ class Database:
                     f"supported version {self.SCHEMA_VERSION}"
                 )
 
-            self._connection.executescript(
-                """
-                BEGIN IMMEDIATE;
+            if version < 1:
+                self._migrate_to_v1()
 
-                CREATE TABLE IF NOT EXISTS events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+            if version < 2:
+                self._migrate_to_v2()
 
-                    source TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    timestamp_us INTEGER NOT NULL
-                        CHECK (timestamp_us >= 0),
+    def _migrate_to_v1(self) -> None:
+        """Initial schema: events and collector_state."""
+        self._connection.executescript(
+            """
+            BEGIN IMMEDIATE;
 
-                    message TEXT NOT NULL,
-                    priority INTEGER
-                        CHECK (
-                            priority IS NULL
-                            OR priority BETWEEN 0 AND 7
-                        ),
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
 
-                    boot_id TEXT,
-                    hostname TEXT,
+                source TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                timestamp_us INTEGER NOT NULL
+                    CHECK (timestamp_us >= 0),
 
-                    pid INTEGER,
-                    uid INTEGER,
-                    gid INTEGER,
+                message TEXT NOT NULL,
+                priority INTEGER
+                    CHECK (
+                        priority IS NULL
+                        OR priority BETWEEN 0 AND 7
+                    ),
 
-                    comm TEXT,
-                    exe TEXT,
-                    unit TEXT,
+                boot_id TEXT,
+                hostname TEXT,
 
-                    journal_cursor TEXT,
+                pid INTEGER,
+                uid INTEGER,
+                gid INTEGER,
 
-                    raw_fields_json TEXT NOT NULL DEFAULT '{}'
-                );
+                comm TEXT,
+                exe TEXT,
+                unit TEXT,
 
-                CREATE UNIQUE INDEX IF NOT EXISTS
-                    idx_events_source_cursor
-                ON events(source, journal_cursor)
-                WHERE journal_cursor IS NOT NULL;
+                journal_cursor TEXT,
 
-                CREATE INDEX IF NOT EXISTS
-                    idx_events_timestamp
-                ON events(timestamp_us);
+                raw_fields_json TEXT NOT NULL DEFAULT '{}'
+            );
 
-                CREATE INDEX IF NOT EXISTS
-                    idx_events_source
-                ON events(source);
+            CREATE UNIQUE INDEX IF NOT EXISTS
+                idx_events_source_cursor
+            ON events(source, journal_cursor)
+            WHERE journal_cursor IS NOT NULL;
 
-                CREATE TABLE IF NOT EXISTS collector_state (
-                    collector_name TEXT PRIMARY KEY,
-                    last_cursor TEXT NOT NULL,
-                    updated_at_us INTEGER NOT NULL
-                );
+            CREATE INDEX IF NOT EXISTS
+                idx_events_timestamp
+            ON events(timestamp_us);
 
-                PRAGMA user_version = 1;
+            CREATE INDEX IF NOT EXISTS
+                idx_events_source
+            ON events(source);
 
-                COMMIT;
-                """
-            )
+            CREATE TABLE IF NOT EXISTS collector_state (
+                collector_name TEXT PRIMARY KEY,
+                last_cursor TEXT NOT NULL,
+                updated_at_us INTEGER NOT NULL
+            );
+
+            PRAGMA user_version = 1;
+
+            COMMIT;
+            """
+        )
+
+    def _migrate_to_v2(self) -> None:
+        """Add query indexes, FTS5 search index, and alerts table."""
+        self._connection.executescript(
+            """
+            BEGIN IMMEDIATE;
+
+            CREATE INDEX IF NOT EXISTS
+                idx_events_priority_timestamp
+            ON events(priority, timestamp_us);
+
+            CREATE INDEX IF NOT EXISTS
+                idx_events_unit_timestamp
+            ON events(unit, timestamp_us);
+
+            CREATE INDEX IF NOT EXISTS
+                idx_events_boot_id
+            ON events(boot_id);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS events_fts
+            USING fts5(
+                message,
+                unit,
+                content='events',
+                content_rowid='id'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS events_ai
+            AFTER INSERT ON events BEGIN
+                INSERT INTO events_fts(rowid, message, unit)
+                VALUES (new.id, new.message, COALESCE(new.unit, ''));
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS events_ad
+            AFTER DELETE ON events BEGIN
+                INSERT INTO events_fts(events_fts, rowid, message, unit)
+                VALUES ('delete', old.id, old.message, COALESCE(old.unit, ''));
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS events_au
+            AFTER UPDATE ON events BEGIN
+                INSERT INTO events_fts(events_fts, rowid, message, unit)
+                VALUES ('delete', old.id, old.message, COALESCE(old.unit, ''));
+                INSERT INTO events_fts(rowid, message, unit)
+                VALUES (new.id, new.message, COALESCE(new.unit, ''));
+            END;
+
+            -- Backfill FTS5 index for any pre-existing v1 rows.
+            INSERT INTO events_fts(rowid, message, unit)
+            SELECT id, message, COALESCE(unit, '')
+            FROM events;
+
+            CREATE TABLE IF NOT EXISTS alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rule_id TEXT NOT NULL,
+                severity INTEGER NOT NULL
+                    CHECK (severity BETWEEN 0 AND 7),
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                unit TEXT,
+                first_seen_us INTEGER NOT NULL
+                    CHECK (first_seen_us >= 0),
+                last_seen_us INTEGER NOT NULL
+                    CHECK (last_seen_us >= 0),
+                occurrence_count INTEGER NOT NULL DEFAULT 1
+                    CHECK (occurrence_count >= 1),
+                status TEXT NOT NULL DEFAULT 'open'
+                    CHECK (status IN ('open', 'acknowledged', 'resolved')),
+                sample_event_id INTEGER
+                    REFERENCES events(id) ON DELETE SET NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS
+                idx_alerts_status_last_seen
+            ON alerts(status, last_seen_us DESC);
+
+            CREATE INDEX IF NOT EXISTS
+                idx_alerts_rule_unit_status
+            ON alerts(rule_id, unit, status);
+
+            PRAGMA user_version = 2;
+
+            COMMIT;
+            """
+        )
 
     @staticmethod
     def _event_values(event: SystemEvent) -> tuple[Any, ...]:
@@ -345,6 +439,34 @@ class Database:
             )
 
             return event
+
+    def prune_events_before(self, cutoff_timestamp_us: int) -> int:
+        """Delete events older than cutoff_timestamp_us and return count."""
+        if cutoff_timestamp_us < 0:
+            raise ValueError("cutoff_timestamp_us cannot be negative")
+
+        with self._lock:
+            connection = self._connection
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = connection.execute(
+                    "DELETE FROM events WHERE timestamp_us < ?",
+                    (cutoff_timestamp_us,),
+                )
+                deleted = cursor.rowcount
+                connection.execute("COMMIT")
+                return deleted
+            except Exception:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+    def incremental_vacuum(self, pages: int = 200) -> None:
+        """Reclaim up to `pages` free pages back to the OS."""
+        if self.database_path == ":memory:":
+            return
+        with self._lock:
+            self._connection.execute(f"PRAGMA incremental_vacuum({int(pages)})")
 
     def close(self) -> None:
         """Close the database connection."""
