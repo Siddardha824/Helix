@@ -40,6 +40,16 @@ def get_database_path(
 
     return data_home / "helix" / "helix.db"
 
+def get_retention_days(
+    environ: Mapping[str, str] | None = None,
+) -> int | None:
+    """Resolve log retention window in days (0 disables pruning)."""
+    env = os.environ if environ is None else environ
+    raw = env.get("HELIX_RETENTION_DAYS", "30").strip()
+    days = int(raw)
+    if days < 0:
+        raise ValueError("HELIX_RETENTION_DAYS cannot be negative")
+    return None if days == 0 else days
 
 def configure_logging(
     environ: Mapping[str, str] | None = None,
@@ -92,6 +102,7 @@ def main() -> int:
     try:
         configure_logging()
         database_path = get_database_path()
+        retention_days = get_retention_days()
 
     except ValueError as exc:
         print(
@@ -116,6 +127,7 @@ def main() -> int:
         supervisor = DaemonSupervisor(
             database_path=database_path,
             logger=logger,
+            retention_days=retention_days,
         )
 
         supervisor.run()

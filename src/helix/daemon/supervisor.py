@@ -8,6 +8,7 @@ from typing import Callable
 
 from helix.daemon.collector_manager import CollectorManager
 from helix.daemon.signals import SignalHandler
+from helix.daemon.retention import RetentionWorker
 from helix.storage.database import Database
 
 
@@ -31,6 +32,7 @@ class DaemonSupervisor:
         ),
         logger: logging.Logger | None = None,
         shutdown_timeout: float | None = 30.0,
+        retention_days: int | None = 30
     ) -> None:
         if shutdown_timeout is not None and shutdown_timeout < 0:
             raise ValueError(
@@ -42,11 +44,13 @@ class DaemonSupervisor:
         self.collector_manager_factory = collector_manager_factory
         self.logger = logger or logging.getLogger(__name__)
         self.shutdown_timeout = shutdown_timeout
+        self.retention_days = retention_days
 
         self.stop_event = Event()
 
         self.database: Database | None = None
         self.collector_manager: CollectorManager | None = None
+        self.retention_worker: RetentionWorker | None = None
         self.signal_handler = SignalHandler(
             self.stop_event,
             logger=self.logger,
@@ -104,6 +108,14 @@ class DaemonSupervisor:
 
             self.collector_manager.start()
 
+            if self.retention_days is not None:
+                self.retention_worker = RetentionWorker(
+                    database=self.database,
+                    retention_days=self.retention_days,
+                    logger=self.logger,
+                )
+                self.retention_worker.start()
+
             self.logger.info("Helix daemon started")
 
             self.stop_event.wait()
@@ -137,7 +149,13 @@ class DaemonSupervisor:
                 timeout=self.shutdown_timeout
             )
 
-        if not collectors_stopped:
+        retention_stopped = True
+        if self.retention_worker is not None:
+            retention_stopped = self.retention_worker.stop(
+                timeout=self.shutdown_timeout
+            )
+
+        if not (collectors_stopped and retention_stopped):
             self.logger.critical(
                 "Collectors are still running. "
                 "The database will remain open to avoid "
