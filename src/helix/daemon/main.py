@@ -88,6 +88,16 @@ def configure_logging(
         force=True,
     )
 
+def get_diagnostics_enabled(
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    env = os.environ if environ is None else environ
+    raw = env.get("HELIX_DIAGNOSTICS_ENABLED", "true").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid HELIX_DIAGNOSTICS_ENABLED: {raw!r}")
 
 def main() -> int:
     """
@@ -103,6 +113,7 @@ def main() -> int:
         configure_logging()
         database_path = get_database_path()
         retention_days = get_retention_days()
+        enable_diagnostics = get_diagnostics_enabled()
 
     except ValueError as exc:
         print(
@@ -128,6 +139,7 @@ def main() -> int:
             database_path=database_path,
             logger=logger,
             retention_days=retention_days,
+            enable_diagnostics=enable_diagnostics,
         )
 
         supervisor.run()

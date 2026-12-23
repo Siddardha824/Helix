@@ -25,6 +25,7 @@ class DaemonSupervisorTests(unittest.TestCase):
             database_path=Path("/tmp/helix-test.db"),
             database_factory=self.database_factory,
             collector_manager_factory=self.manager_factory,
+            enable_diagnostics=False
         )
 
     def test_initial_state(self):

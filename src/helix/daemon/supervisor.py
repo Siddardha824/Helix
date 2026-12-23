@@ -10,6 +10,7 @@ from helix.daemon.collector_manager import CollectorManager
 from helix.daemon.signals import SignalHandler
 from helix.daemon.retention import RetentionWorker
 from helix.storage.database import Database
+from helix.diagnostics.engine import DiagnosticsWorker
 
 
 DatabaseFactory = Callable[[str | Path], Database]
@@ -32,7 +33,8 @@ class DaemonSupervisor:
         ),
         logger: logging.Logger | None = None,
         shutdown_timeout: float | None = 30.0,
-        retention_days: int | None = 30
+        retention_days: int | None = 30,
+        enable_diagnostics: bool = True,
     ) -> None:
         if shutdown_timeout is not None and shutdown_timeout < 0:
             raise ValueError(
@@ -45,12 +47,14 @@ class DaemonSupervisor:
         self.logger = logger or logging.getLogger(__name__)
         self.shutdown_timeout = shutdown_timeout
         self.retention_days = retention_days
+        self.enable_diagnostics = enable_diagnostics
 
         self.stop_event = Event()
 
         self.database: Database | None = None
         self.collector_manager: CollectorManager | None = None
         self.retention_worker: RetentionWorker | None = None
+        self.diagnostics_worker: DiagnosticsWorker | None = None
         self.signal_handler = SignalHandler(
             self.stop_event,
             logger=self.logger,
@@ -116,6 +120,13 @@ class DaemonSupervisor:
                 )
                 self.retention_worker.start()
 
+            if self.enable_diagnostics:
+                self.diagnostics_worker = DiagnosticsWorker(
+                    database=self.database,
+                    logger=self.logger,
+                )
+                self.diagnostics_worker.start()
+
             self.logger.info("Helix daemon started")
 
             self.stop_event.wait()
@@ -155,13 +166,18 @@ class DaemonSupervisor:
                 timeout=self.shutdown_timeout
             )
 
-        if not (collectors_stopped and retention_stopped):
-            self.logger.critical(
-                "Collectors are still running. "
-                "The database will remain open to avoid "
-                "closing it while collectors may still be using it."
+        diagnostics_stopped = True
+        if self.diagnostics_worker is not None:
+            diagnostics_stopped = self.diagnostics_worker.stop(
+                timeout=self.shutdown_timeout
             )
 
+        if not (collectors_stopped and retention_stopped and diagnostics_stopped):
+            self.logger.critical(
+                "Background workers are still running. "
+                "The database will remain open to avoid "
+                "closing it while workers may still be using it."
+            )
             self.signal_handler.restore()
             self._running = False
             return
