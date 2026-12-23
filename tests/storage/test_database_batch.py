@@ -113,6 +113,20 @@ class DatabaseBatchTests(unittest.TestCase):
 
         self.assertEqual(self.database.get_event_count(), 1)
 
+    def test_empty_batch_and_non_cursor_integrity_error_rollback(self):
+        import sqlite3
+
+        self.assertEqual(self.database.store_events([]), 0)
+
+        # Bypass dataclass validation to trigger SQLite CHECK constraint failure.
+        bad = self.make_event(2)
+        object.__setattr__(bad, "priority", 99)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.database.store_events([self.make_event(1), bad])
+
+        self.assertEqual(self.database.get_event_count(), 0)
+        self.assertIsNone(self.database.get_last_cursor("journald.system"))
+
 
 if __name__ == "__main__":
     unittest.main()

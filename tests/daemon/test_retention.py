@@ -48,6 +48,49 @@ class RetentionWorkerTests(unittest.TestCase):
         self.assertEqual(deleted, 1)
         self.assertEqual(self.db.get_event_count(), 1)
 
+    def test_prune_once_clamps_cutoff_and_vacuums_only_on_delete(self):
+        from unittest.mock import patch
+
+        worker = RetentionWorker(self.db, retention_days=30)
+        with patch.object(self.db, "incremental_vacuum") as mock_vacuum:
+            # now_us smaller than retention window clamps cutoff to 0.
+            self.assertEqual(worker.prune_once(now_us=1_000), 0)
+            mock_vacuum.assert_not_called()
+
+            self.db.store_event(
+                SystemEvent(
+                    source="journald.system",
+                    event_type="journal.entry",
+                    timestamp_us=1_000,
+                    message="Expired",
+                    journal_cursor="c-exp",
+                )
+            )
+            now_us = 40 * SECONDS_PER_DAY * MICROSECONDS_PER_SECOND
+            self.assertEqual(worker.prune_once(now_us=now_us), 1)
+            mock_vacuum.assert_called_once()
+
+    def test_validation_and_lifecycle_guards(self):
+        with self.assertRaises(ValueError):
+            RetentionWorker(self.db, retention_days=0)
+        with self.assertRaises(ValueError):
+            RetentionWorker(self.db, interval_seconds=0)
+
+        worker = RetentionWorker(self.db, retention_days=30, interval_seconds=60.0)
+        with self.assertRaises(ValueError):
+            worker.stop(timeout=-1)
+        self.assertTrue(worker.stop())
+        with self.assertRaises(RuntimeError):
+            worker.start()
+
+        live_worker = RetentionWorker(self.db, retention_days=30, interval_seconds=60.0)
+        live_worker.start()
+        with self.assertRaises(RuntimeError):
+            live_worker.start()
+        self.assertTrue(live_worker.stop(timeout=2.0))
+        with self.assertRaises(RuntimeError):
+            live_worker.start()
+
     def test_start_and_stop_interrupts_sleep(self):
         worker = RetentionWorker(
             self.db,

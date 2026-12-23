@@ -10,7 +10,9 @@ from helix.daemon.main import (
     get_daemon_notification_min_severity,
     get_daemon_notifications_enabled,
     get_database_path,
+    get_diagnostics_enabled,
     get_ipc_enabled,
+    get_retention_days,
     main,
 )
 
@@ -87,6 +89,18 @@ class LoggingConfigurationTests(unittest.TestCase):
 
 class DaemonMainTests(unittest.TestCase):
 
+    def test_retention_days_and_diagnostics_config(self):
+        self.assertEqual(get_retention_days({}), 30)
+        self.assertIsNone(get_retention_days({"HELIX_RETENTION_DAYS": "0"}))
+        self.assertEqual(get_retention_days({"HELIX_RETENTION_DAYS": "14"}), 14)
+        with self.assertRaises(ValueError):
+            get_retention_days({"HELIX_RETENTION_DAYS": "-1"})
+
+        self.assertTrue(get_diagnostics_enabled({}))
+        self.assertFalse(get_diagnostics_enabled({"HELIX_DIAGNOSTICS_ENABLED": "off"}))
+        with self.assertRaises(ValueError):
+            get_diagnostics_enabled({"HELIX_DIAGNOSTICS_ENABLED": "maybe"})
+
     def test_default_ipc_and_daemon_notification_config(self):
         self.assertTrue(get_ipc_enabled({}))
         self.assertTrue(get_daemon_notifications_enabled({}))
@@ -149,6 +163,14 @@ class DaemonMainTests(unittest.TestCase):
             self.assertTrue(database_path.parent.is_dir())
 
             mock_supervisor_class.assert_called_once()
+            kwargs = mock_supervisor_class.call_args.kwargs
+            self.assertEqual(kwargs["database_path"], database_path)
+            self.assertEqual(kwargs["retention_days"], 30)
+            self.assertTrue(kwargs["enable_diagnostics"])
+            self.assertTrue(kwargs["enable_ipc"])
+            self.assertTrue(kwargs["enable_daemon_notifications"])
+            self.assertEqual(kwargs["daemon_notification_min_severity"], 3)
+            self.assertEqual(kwargs["daemon_notification_cooldown"], 60.0)
             supervisor.run.assert_called_once()
 
     @patch("helix.daemon.main.configure_logging")

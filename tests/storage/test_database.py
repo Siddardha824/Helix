@@ -138,6 +138,46 @@ class TestDatabase(unittest.TestCase):
                 b"Binary message",
             )
 
+    def test_missing_event_returns_none_and_context_manager_closes(self):
+        self.assertIsNone(self.database.get_event(999))
+        with Database(":memory:") as mem_db:
+            self.assertEqual(mem_db.get_event_count(), 0)
+            mem_db.incremental_vacuum()  # no-op on :memory:
+        with self.assertRaises(Exception):
+            mem_db.get_event_count()
+
+    def test_future_schema_version_rejected(self):
+        import sqlite3
+
+        future_path = Path(self.temp_dir.name) / "future.db"
+        conn = sqlite3.connect(future_path)
+        conn.execute(f"PRAGMA user_version = {Database.SCHEMA_VERSION + 1}")
+        conn.close()
+
+        with self.assertRaises(RuntimeError):
+            Database(future_path)
+
+    def test_prune_rejects_negative_cutoff_and_fts_update_trigger(self):
+        with self.assertRaises(ValueError):
+            self.database.prune_events_before(-1)
+
+        self.database.store_event(self.create_event(message="Original token"))
+        with self.database._lock:
+            self.database._connection.execute(
+                "UPDATE events SET message = ? WHERE id = 1",
+                ("Replaced token",),
+            )
+        rows = self.database._connection.execute(
+            "SELECT rowid FROM events_fts WHERE events_fts MATCH ?",
+            ('"Replaced"',),
+        ).fetchall()
+        self.assertEqual([r[0] for r in rows], [1])
+        old_rows = self.database._connection.execute(
+            "SELECT rowid FROM events_fts WHERE events_fts MATCH ?",
+            ('"Original"',),
+        ).fetchall()
+        self.assertEqual(old_rows, [])
+
 
 if __name__ == "__main__":
     unittest.main()

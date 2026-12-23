@@ -114,6 +114,101 @@ class DaemonSupervisorTests(unittest.TestCase):
         )
         self.assertFalse(self.supervisor.running)
 
+    def test_run_guards_against_double_start_and_restart(self):
+        self.supervisor._running = True
+        with self.assertRaises(RuntimeError):
+            self.supervisor.run()
+
+        self.supervisor._running = False
+        self.supervisor._shutdown_complete = True
+        with self.assertRaises(RuntimeError):
+            self.supervisor.run()
+
+    def test_run_handles_startup_failure_and_shuts_down(self):
+        self.manager.start.side_effect = RuntimeError("collector boom")
+
+        with self.assertRaises(RuntimeError):
+            self.supervisor.run()
+
+        self.manager.stop.assert_called_once()
+        self.database.close.assert_called_once()
+        self.assertTrue(self.supervisor.shutdown_complete)
+        self.assertFalse(self.supervisor.running)
+
+    def test_get_daemon_status_reflects_components(self):
+        status = self.supervisor._get_daemon_status()
+        self.assertEqual(
+            status,
+            {
+                "running": False,
+                "collectors_running": False,
+                "retention_enabled": False,
+                "diagnostics_enabled": False,
+                "daemon_notifications_enabled": False,
+            },
+        )
+
+        self.manager.is_running = True
+        self.supervisor.collector_manager = self.manager
+        self.supervisor.retention_worker = MagicMock()
+        self.supervisor.diagnostics_worker = MagicMock()
+        self.supervisor.notifier = MagicMock()
+        self.assertEqual(
+            self.supervisor._get_daemon_status(),
+            {
+                "running": False,
+                "collectors_running": True,
+                "retention_enabled": True,
+                "diagnostics_enabled": True,
+                "daemon_notifications_enabled": True,
+            },
+        )
+
+    def test_handle_new_alert_isolates_ipc_and_notifier_errors(self):
+        from helix.storage.alerts import AlertMatch
+
+        ipc = MagicMock()
+        ipc.broadcast_alert.side_effect = RuntimeError("ipc down")
+        notifier = MagicMock()
+        notifier.notify_alert.side_effect = RuntimeError("dbus down")
+        self.supervisor.ipc_server = ipc
+        self.supervisor.notifier = notifier
+
+        match = AlertMatch(
+            rule_id="kernel.hardware",
+            severity=2,
+            title="OOM",
+            summary="killed",
+            timestamp_us=1_000,
+            unit="kernel",
+        )
+        # Should not raise even when both fan-out targets fail.
+        self.supervisor._handle_new_alert(1, match)
+        ipc.broadcast_alert.assert_called_once_with(1, match)
+        notifier.notify_alert.assert_called_once_with(1, match)
+
+    def test_database_not_closed_if_other_components_fail_to_stop(self):
+        for attr in ("retention_worker", "diagnostics_worker", "ipc_server"):
+            supervisor = DaemonSupervisor(
+                database_path=Path("/tmp/helix-test.db"),
+                database_factory=self.database_factory,
+                collector_manager_factory=self.manager_factory,
+                retention_days=None,
+                enable_diagnostics=False,
+                enable_ipc=False,
+                enable_daemon_notifications=False,
+            )
+            db = MagicMock()
+            failing = MagicMock()
+            failing.stop.return_value = False
+            supervisor.database = db
+            setattr(supervisor, attr, failing)
+
+            supervisor._shutdown()
+
+            db.close.assert_not_called()
+            self.assertFalse(supervisor.shutdown_complete)
+
 
 if __name__ == "__main__":
     unittest.main()

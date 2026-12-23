@@ -57,19 +57,23 @@ class KernelHardwareRule:
         unit = event.get("unit")
         comm = event.get("comm")
 
+        priority = event.get("priority")
         is_kernel = (
             unit == "kernel"
             or comm == "kernel"
             or event.get("pid") == 0
         )
-        if not is_kernel and event.get("priority", 7) > 3:
+        if not is_kernel and (priority is None or priority > 3):
             return None
 
         for pattern, severity, title in self._PATTERNS:
             if pattern.search(message):
+                effective_severity = (
+                    min(severity, priority) if priority is not None else severity
+                )
                 return AlertMatch(
                     rule_id=self.rule_id,
-                    severity=min(severity, event.get("priority") or severity),
+                    severity=effective_severity,
                     title=title,
                     summary=message[:300],
                     timestamp_us=event["timestamp_us"],

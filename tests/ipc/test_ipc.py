@@ -41,6 +41,23 @@ class ProtocolTests(unittest.TestCase):
             {"command": "ping", "params": {}},
         )
 
+    def test_socket_path_fallback_and_decode_validation(self):
+        import os
+        from helix.ipc.protocol import MAX_MESSAGE_BYTES
+
+        self.assertEqual(
+            get_socket_path({}),
+            Path(f"/tmp/helix-{os.getuid()}") / "helix.sock",
+        )
+        self.assertEqual(
+            get_socket_path({"HELIX_SOCKET_PATH": "~/custom.sock"}),
+            Path.home() / "custom.sock",
+        )
+        with self.assertRaises(ValueError):
+            decode_message(b"x" * (MAX_MESSAGE_BYTES + 1))
+        with self.assertRaises(ValueError):
+            decode_message(b"[1, 2, 3]\n")
+
 
 class IPCServerClientTests(unittest.TestCase):
 
@@ -203,6 +220,91 @@ class IPCServerClientTests(unittest.TestCase):
         self.assertTrue(self.socket_path.exists())
         self.assertTrue(self.server.stop(timeout=2.0))
         self.assertFalse(self.socket_path.exists())
+
+    def test_socket_permissions_and_lifecycle_guards(self):
+        import stat
+
+        mode = stat.S_IMODE(self.socket_path.stat().st_mode)
+        self.assertEqual(mode, 0o600)
+        with self.assertRaises(RuntimeError):
+            self.server.start()
+        with self.assertRaises(ValueError):
+            self.server.stop(timeout=-1)
+        self.assertTrue(self.server.stop(timeout=2.0))
+        with self.assertRaises(RuntimeError):
+            self.server.start()
+
+    def test_malformed_requests_and_filter_passthrough(self):
+        import socket
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.0)
+            sock.connect(str(self.socket_path))
+            sock.sendall(b"{not-json}\n")
+            resp = decode_message(sock.recv(4096))
+            self.assertFalse(resp["ok"])
+            self.assertIn("Invalid JSON", resp["error"])
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.0)
+            sock.connect(str(self.socket_path))
+            sock.sendall(encode_message({"command": "ping", "params": ["bad"]}))
+            resp = decode_message(sock.recv(4096))
+            self.assertFalse(resp["ok"])
+            self.assertIn("params must be a JSON object", resp["error"])
+
+        # Query filters forwarded properly.
+        filtered = self.client.query_events(
+            sources=["journald.user"],
+            units=["pipewire.service"],
+            priorities=[6],
+            start_us=1_500_000,
+            end_us=2_500_000,
+        )
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0]["unit"], "pipewire.service")
+
+        # list_alerts filter passthrough.
+        self.alert_store.record_alert(
+            AlertMatch(
+                rule_id="r1",
+                severity=1,
+                title="Critical",
+                summary="boom",
+                timestamp_us=1_000,
+                unit="kernel",
+            )
+        )
+        self.alert_store.record_alert(
+            AlertMatch(
+                rule_id="r2",
+                severity=4,
+                title="Warn",
+                summary="meh",
+                timestamp_us=2_000,
+                unit="app.service",
+            )
+        )
+        self.assertEqual(len(self.client.list_alerts(max_severity=2)), 1)
+        self.assertEqual(len(self.client.list_alerts(unit="app.service")), 1)
+
+    def test_broadcast_prunes_dead_subscribers(self):
+        dead = MagicMock()
+        dead.sendall.side_effect = OSError("broken pipe")
+        with self.server._lock:
+            self.server._alert_subscribers.add(dead)
+
+        match = AlertMatch(
+            rule_id="kernel.hardware",
+            severity=2,
+            title="OOM",
+            summary="killed",
+            timestamp_us=1_000,
+            unit="kernel",
+        )
+        self.assertEqual(self.server.broadcast_alert(99, match), 0)
+        with self.server._lock:
+            self.assertNotIn(dead, self.server._alert_subscribers)
 
 
 class SupervisorPhase4WiringTests(unittest.TestCase):

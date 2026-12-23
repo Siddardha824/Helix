@@ -107,6 +107,67 @@ class EventQueryServiceTests(unittest.TestCase):
             [],
         )
 
+    def test_additional_filters_validation_and_fts_edge_cases(self):
+        with self.assertRaises(ValueError):
+            self.queries.query_events(limit=0)
+        with self.assertRaises(ValueError):
+            self.queries.query_events(limit=5001)
+        with self.assertRaises(ValueError):
+            self.queries.get_event_rate_buckets(0, 10, bucket_size_us=0)
+
+        self.assertEqual(
+            [r["id"] for r in self.queries.query_events(EventFilter(sources=("journald.user",)))],
+            [3],
+        )
+        self.assertEqual(
+            [r["id"] for r in self.queries.query_events(EventFilter(priorities=(2,)))],
+            [2],
+        )
+        self.assertEqual(
+            [r["id"] for r in self.queries.query_events(EventFilter(units=("NetworkManager.service",)))],
+            [1],
+        )
+        self.assertEqual(
+            [r["id"] for r in self.queries.query_events(EventFilter(boot_id="boot-2"))],
+            [3],
+        )
+        self.assertEqual(
+            [r["id"] for r in self.queries.query_events(EventFilter(start_us=1_500_000, end_us=2_500_000))],
+            [2],
+        )
+        self.assertEqual(
+            [r["id"] for r in self.queries.query_events(after_id=1)],
+            [3, 2],
+        )
+        # Whitespace-only FTS search returns all events; quotes are escaped safely.
+        self.assertEqual(
+            len(self.queries.query_events(EventFilter(search_text="   "))),
+            3,
+        )
+        self.assertEqual(
+            self.queries.query_events(EventFilter(search_text='unclosed"quote')),
+            [],
+        )
+
+        self.assertEqual(
+            self.queries.get_distinct_units(),
+            ["NetworkManager.service", "pipewire.service", "systemd-journald"],
+        )
+        self.assertEqual(
+            self.queries.get_priority_counts(start_us=2_000_000, end_us=3_000_000),
+            {2: 1, 3: 1},
+        )
+        self.assertEqual(
+            self.queries.get_top_error_units(max_priority=3, start_us=2_500_000),
+            [("pipewire.service", 1)],
+        )
+        self.assertEqual(
+            self.queries.get_event_rate_buckets(
+                start_us=0, end_us=5_000_000, bucket_size_us=2_000_000, max_priority=3
+            ),
+            [(2_000_000, 2)],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

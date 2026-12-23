@@ -12,6 +12,7 @@ from helix.storage.database import Database
 
 
 DIAGNOSTICS_CHECKPOINT_NAME = "diagnostics.engine"
+DIAGNOSTICS_MIN_TIMESTAMP_KEY = "diagnostics.min_timestamp_us"
 
 # Callback invoked when a brand-new alert is created: (alert_id, match)
 AlertCallback = Callable[[int, AlertMatch], None]
@@ -115,21 +116,58 @@ class DiagnosticsWorker:
     def _get_checkpoint_id(self) -> int:
         saved = self.database.get_last_cursor(DIAGNOSTICS_CHECKPOINT_NAME)
         if saved is not None:
+            if self._min_timestamp_us is None and self.start_from_latest:
+                saved_min_ts = self.database.get_last_cursor(
+                    DIAGNOSTICS_MIN_TIMESTAMP_KEY
+                )
+                if saved_min_ts is not None:
+                    self._min_timestamp_us = int(saved_min_ts)
             return int(saved)
 
         if not self.start_from_latest:
             return 0
 
         # On first run, skip both existing rows and historical backfill events
-        # whose timestamps predate this daemon startup.
+        # whose timestamps predate this daemon startup. Persist the cutoff so
+        # restarts during initial backfill continue skipping historical rows.
         self._min_timestamp_us = time.time_ns() // 1000
 
         with self.database._lock:
-            row = self.database._connection.execute(
-                "SELECT COALESCE(MAX(id), 0) AS max_id FROM events"
-            ).fetchone()
-        latest_id = int(row["max_id"])
-        self._save_checkpoint_id(latest_id)
+            conn = self.database._connection
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) AS max_id FROM events"
+                ).fetchone()
+                latest_id = int(row["max_id"])
+                now_us = time.time_ns() // 1000
+                conn.executemany(
+                    """
+                    INSERT INTO collector_state (
+                        collector_name,
+                        last_cursor,
+                        updated_at_us
+                    )
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(collector_name)
+                    DO UPDATE SET
+                        last_cursor = excluded.last_cursor,
+                        updated_at_us = excluded.updated_at_us
+                    """,
+                    [
+                        (DIAGNOSTICS_CHECKPOINT_NAME, str(latest_id), now_us),
+                        (
+                            DIAGNOSTICS_MIN_TIMESTAMP_KEY,
+                            str(self._min_timestamp_us),
+                            now_us,
+                        ),
+                    ],
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
         return latest_id
 
 

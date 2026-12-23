@@ -132,6 +132,29 @@ class DesktopNotifierTests(unittest.TestCase):
         )
         self.assertFalse(failing.notify_alert(1, self._make_match()))
 
+    def test_validation_runner_exception_and_unit_none_body(self):
+        with self.assertRaises(ValueError):
+            DesktopNotifier(min_severity=8)
+        with self.assertRaises(ValueError):
+            DesktopNotifier(cooldown_seconds=-1)
+
+        def exploding_runner(_cmd):
+            raise OSError("exec failed")
+
+        exploding = DesktopNotifier(
+            notify_binary="/usr/bin/notify-send",
+            runner=exploding_runner,
+        )
+        self.assertFalse(exploding.notify_alert(1, self._make_match()))
+
+        seen: list[list[str]] = []
+        no_unit = DesktopNotifier(
+            notify_binary="/usr/bin/notify-send",
+            runner=lambda cmd: (seen.append(cmd) or None),
+        )
+        self.assertTrue(no_unit.notify_alert(5, self._make_match(unit=None)))
+        self.assertEqual(seen[0][-1], "Killed process 42 (python)")
+
 
 if __name__ == "__main__":
     unittest.main()
