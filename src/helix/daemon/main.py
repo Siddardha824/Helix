@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from helix.daemon.supervisor import DaemonSupervisor
+from helix.ipc.protocol import get_socket_path
 
 
 DEFAULT_LOG_LEVEL = "INFO"
@@ -51,6 +52,65 @@ def get_retention_days(
         raise ValueError("HELIX_RETENTION_DAYS cannot be negative")
     return None if days == 0 else days
 
+def _parse_bool_env(
+    env: Mapping[str, str],
+    key: str,
+    default: str = "true",
+) -> bool:
+    raw = env.get(key, default).strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid {key}: {raw!r}")
+
+
+def get_diagnostics_enabled(
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    env = os.environ if environ is None else environ
+    return _parse_bool_env(env, "HELIX_DIAGNOSTICS_ENABLED", "true")
+
+
+def get_ipc_enabled(
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    env = os.environ if environ is None else environ
+    return _parse_bool_env(env, "HELIX_IPC_ENABLED", "true")
+
+
+def get_daemon_notifications_enabled(
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    env = os.environ if environ is None else environ
+    return _parse_bool_env(env, "HELIX_DAEMON_NOTIFICATIONS_ENABLED", "true")
+
+
+def get_daemon_notification_min_severity(
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    env = os.environ if environ is None else environ
+    raw = env.get("HELIX_DAEMON_NOTIFICATION_MIN_SEVERITY", "3").strip()
+    severity = int(raw)
+    if not 0 <= severity <= 7:
+        raise ValueError(
+            "HELIX_DAEMON_NOTIFICATION_MIN_SEVERITY must be between 0 and 7"
+        )
+    return severity
+
+
+def get_daemon_notification_cooldown(
+    environ: Mapping[str, str] | None = None,
+) -> float:
+    env = os.environ if environ is None else environ
+    raw = env.get("HELIX_DAEMON_NOTIFICATION_COOLDOWN", "60").strip()
+    cooldown = float(raw)
+    if cooldown < 0:
+        raise ValueError(
+            "HELIX_DAEMON_NOTIFICATION_COOLDOWN cannot be negative"
+        )
+    return cooldown
+
 def configure_logging(
     environ: Mapping[str, str] | None = None,
 ) -> None:
@@ -88,17 +148,6 @@ def configure_logging(
         force=True,
     )
 
-def get_diagnostics_enabled(
-    environ: Mapping[str, str] | None = None,
-) -> bool:
-    env = os.environ if environ is None else environ
-    raw = env.get("HELIX_DIAGNOSTICS_ENABLED", "true").strip().lower()
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"Invalid HELIX_DIAGNOSTICS_ENABLED: {raw!r}")
-
 def main() -> int:
     """
     Initialize and run the Helix daemon.
@@ -114,6 +163,13 @@ def main() -> int:
         database_path = get_database_path()
         retention_days = get_retention_days()
         enable_diagnostics = get_diagnostics_enabled()
+        enable_ipc = get_ipc_enabled()
+        socket_path = get_socket_path()
+        enable_daemon_notifications = get_daemon_notifications_enabled()
+        daemon_notification_min_severity = (
+            get_daemon_notification_min_severity()
+        )
+        daemon_notification_cooldown = get_daemon_notification_cooldown()
 
     except ValueError as exc:
         print(
@@ -140,6 +196,11 @@ def main() -> int:
             logger=logger,
             retention_days=retention_days,
             enable_diagnostics=enable_diagnostics,
+            socket_path=socket_path,
+            enable_ipc=enable_ipc,
+            enable_daemon_notifications=enable_daemon_notifications,
+            daemon_notification_min_severity=daemon_notification_min_severity,
+            daemon_notification_cooldown=daemon_notification_cooldown,
         )
 
         supervisor.run()

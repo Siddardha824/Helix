@@ -203,12 +203,22 @@ class HighSeverityRule:
             raise ValueError("max_priority must be between 0 and 7")
         self.max_priority = max_priority
 
+    _TEMPLATE_UNIT_RE = re.compile(r"^([^@]+@)[^.]*(\.[a-z]+)$")
+    
+    def _normalize_unit(self, unit: str | None) -> str | None:
+        """Collapse systemd template instance IDs (e.g., foo@1234.service -> foo@.service)."""
+        if not unit:
+            return unit
+        return self._TEMPLATE_UNIT_RE.sub(r"\1\2", unit)
+
     def evaluate(self, event: Mapping[str, Any]) -> AlertMatch | None:
         priority = event.get("priority")
         if priority is None or priority > self.max_priority:
             return None
 
-        unit = event.get("unit") or event.get("comm") or event.get("source")
+        raw_unit = event.get("unit") or event.get("comm") or event.get("source")
+        unit = self._normalize_unit(raw_unit)
+
         message = event.get("message") or "(empty message)"
 
         return AlertMatch(

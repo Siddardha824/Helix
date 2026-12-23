@@ -106,6 +106,7 @@ class DiagnosticsWorker:
         self.poll_interval = poll_interval
         self.batch_size = batch_size
         self.start_from_latest = start_from_latest
+        self._min_timestamp_us: int | None = None
 
         self._stop_event = Event()
         self._lock = Lock()
@@ -119,7 +120,10 @@ class DiagnosticsWorker:
         if not self.start_from_latest:
             return 0
 
-        # On first run, skip historical backlog so we only alert on new events.
+        # On first run, skip both existing rows and historical backfill events
+        # whose timestamps predate this daemon startup.
+        self._min_timestamp_us = time.time_ns() // 1000
+
         with self.database._lock:
             row = self.database._connection.execute(
                 "SELECT COALESCE(MAX(id), 0) AS max_id FROM events"
@@ -127,6 +131,7 @@ class DiagnosticsWorker:
         latest_id = int(row["max_id"])
         self._save_checkpoint_id(latest_id)
         return latest_id
+
 
     def _save_checkpoint_id(self, event_id: int) -> None:
         with self.database._lock:
@@ -180,9 +185,21 @@ class DiagnosticsWorker:
             return 0
 
         events = [dict(row) for row in rows]
-        self.engine.process_events(events)
+        if self._min_timestamp_us is not None:
+            live_events = [
+                event
+                for event in events
+                if event["timestamp_us"] >= self._min_timestamp_us
+            ]
+        else:
+            live_events = events
+
+        if live_events:
+            self.engine.process_events(live_events)
+
         self._save_checkpoint_id(events[-1]["id"])
         return len(events)
+
 
     def start(self) -> None:
         with self._lock:

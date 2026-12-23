@@ -1,16 +1,20 @@
-
 from __future__ import annotations
 
 import logging
 from pathlib import Path
 from threading import Event
-from typing import Callable
+from typing import Any, Callable
 
 from helix.daemon.collector_manager import CollectorManager
-from helix.daemon.signals import SignalHandler
 from helix.daemon.retention import RetentionWorker
+from helix.daemon.signals import SignalHandler
+from helix.diagnostics.engine import DiagnosticsEngine, DiagnosticsWorker
+from helix.ipc.notifier import DesktopNotifier
+from helix.ipc.protocol import get_socket_path
+from helix.ipc.server import IPCServer
+from helix.storage.alerts import AlertMatch, AlertStore
 from helix.storage.database import Database
-from helix.diagnostics.engine import DiagnosticsWorker
+from helix.storage.queries import EventQueryService
 
 
 DatabaseFactory = Callable[[str | Path], Database]
@@ -20,8 +24,9 @@ class DaemonSupervisor:
     """
     Coordinate the lifecycle of the Helix daemon.
 
-    The supervisor owns the database, signal handler, and collector
-    manager. Collectors must stop before the database is closed.
+    The supervisor owns the database, signal handler, collector manager,
+    retention worker, diagnostics worker, IPC server, and desktop notifier.
+    All workers and the IPC server must stop before the database is closed.
     """
 
     def __init__(
@@ -35,6 +40,12 @@ class DaemonSupervisor:
         shutdown_timeout: float | None = 30.0,
         retention_days: int | None = 30,
         enable_diagnostics: bool = True,
+        socket_path: str | Path | None = None,
+        enable_ipc: bool = True,
+        enable_daemon_notifications: bool = True,
+        daemon_notification_min_severity: int = 3,
+        daemon_notification_cooldown: float = 60.0,
+        notifier: DesktopNotifier | None = None,
     ) -> None:
         if shutdown_timeout is not None and shutdown_timeout < 0:
             raise ValueError(
@@ -48,6 +59,16 @@ class DaemonSupervisor:
         self.shutdown_timeout = shutdown_timeout
         self.retention_days = retention_days
         self.enable_diagnostics = enable_diagnostics
+        self.socket_path = (
+            Path(socket_path) if socket_path is not None else None
+        )
+        self.enable_ipc = enable_ipc
+        self.enable_daemon_notifications = enable_daemon_notifications
+        self.daemon_notification_min_severity = (
+            daemon_notification_min_severity
+        )
+        self.daemon_notification_cooldown = daemon_notification_cooldown
+
 
         self.stop_event = Event()
 
@@ -55,6 +76,8 @@ class DaemonSupervisor:
         self.collector_manager: CollectorManager | None = None
         self.retention_worker: RetentionWorker | None = None
         self.diagnostics_worker: DiagnosticsWorker | None = None
+        self.ipc_server: IPCServer | None = None
+        self.notifier: DesktopNotifier | None = notifier
         self.signal_handler = SignalHandler(
             self.stop_event,
             logger=self.logger,
@@ -74,6 +97,40 @@ class DaemonSupervisor:
     def request_shutdown(self) -> None:
         """Request graceful daemon shutdown."""
         self.stop_event.set()
+
+    def _get_daemon_status(self) -> dict[str, Any]:
+        """Return runtime status of supervised daemon components."""
+        return {
+            "running": self._running,
+            "collectors_running": (
+                self.collector_manager.is_running
+                if self.collector_manager is not None
+                else False
+            ),
+            "retention_enabled": self.retention_worker is not None,
+            "diagnostics_enabled": self.diagnostics_worker is not None,
+            "daemon_notifications_enabled": self.notifier is not None,
+        }
+
+    def _handle_new_alert(self, alert_id: int, match: AlertMatch) -> None:
+        """Fan out newly created alerts to IPC subscribers and desktop notifications."""
+        if self.ipc_server is not None:
+            try:
+                self.ipc_server.broadcast_alert(alert_id, match)
+            except Exception:
+                self.logger.exception(
+                    "Failed to broadcast alert #%d over IPC",
+                    alert_id,
+                )
+
+        if self.notifier is not None:
+            try:
+                self.notifier.notify_alert(alert_id, match)
+            except Exception:
+                self.logger.exception(
+                    "Failed to send desktop notification for alert #%d",
+                    alert_id,
+                )
 
     def run(self) -> None:
         """
@@ -120,9 +177,40 @@ class DaemonSupervisor:
                 )
                 self.retention_worker.start()
 
+            alert_store = AlertStore(self.database)
+
+            if self.enable_daemon_notifications and self.notifier is None:
+                self.notifier = DesktopNotifier(
+                    enabled=True,
+                    min_severity=self.daemon_notification_min_severity,
+                    cooldown_seconds=self.daemon_notification_cooldown,
+                    logger=self.logger,
+                )
+
+            if self.enable_ipc:
+                resolved_socket = (
+                    self.socket_path
+                    if self.socket_path is not None
+                    else get_socket_path()
+                )
+                self.ipc_server = IPCServer(
+                    socket_path=resolved_socket,
+                    alert_store=alert_store,
+                    query_service=EventQueryService(self.database),
+                    status_provider=self._get_daemon_status,
+                    logger=self.logger,
+                )
+                self.ipc_server.start()
+
             if self.enable_diagnostics:
+                engine = DiagnosticsEngine(
+                    alert_store=alert_store,
+                    on_new_alert=self._handle_new_alert,
+                    logger=self.logger,
+                )
                 self.diagnostics_worker = DiagnosticsWorker(
                     database=self.database,
+                    engine=engine,
                     logger=self.logger,
                 )
                 self.diagnostics_worker.start()
@@ -147,14 +235,19 @@ class DaemonSupervisor:
             self._shutdown()
 
     def _shutdown(self) -> None:
-        """Stop collectors and release daemon resources."""
+        """Stop all workers and IPC server, then release daemon resources."""
 
         self.logger.info("Shutting down Helix daemon")
 
         self.request_shutdown()
 
-        collectors_stopped = True
+        diagnostics_stopped = True
+        if self.diagnostics_worker is not None:
+            diagnostics_stopped = self.diagnostics_worker.stop(
+                timeout=self.shutdown_timeout
+            )
 
+        collectors_stopped = True
         if self.collector_manager is not None:
             collectors_stopped = self.collector_manager.stop(
                 timeout=self.shutdown_timeout
@@ -166,17 +259,22 @@ class DaemonSupervisor:
                 timeout=self.shutdown_timeout
             )
 
-        diagnostics_stopped = True
-        if self.diagnostics_worker is not None:
-            diagnostics_stopped = self.diagnostics_worker.stop(
+        ipc_stopped = True
+        if self.ipc_server is not None:
+            ipc_stopped = self.ipc_server.stop(
                 timeout=self.shutdown_timeout
             )
 
-        if not (collectors_stopped and retention_stopped and diagnostics_stopped):
+        if not (
+            collectors_stopped
+            and retention_stopped
+            and diagnostics_stopped
+            and ipc_stopped
+        ):
             self.logger.critical(
-                "Background workers are still running. "
+                "Background workers or IPC server are still running. "
                 "The database will remain open to avoid "
-                "closing it while workers may still be using it."
+                "closing it while components may still be using it."
             )
             self.signal_handler.restore()
             self._running = False

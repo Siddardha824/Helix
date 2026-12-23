@@ -1,4 +1,3 @@
-
 import logging
 import tempfile
 import unittest
@@ -7,10 +6,13 @@ from unittest.mock import MagicMock, patch
 
 from helix.daemon.main import (
     configure_logging,
+    get_daemon_notification_cooldown,
+    get_daemon_notification_min_severity,
+    get_daemon_notifications_enabled,
     get_database_path,
+    get_ipc_enabled,
     main,
 )
-
 
 class DatabasePathTests(unittest.TestCase):
 
@@ -84,6 +86,46 @@ class LoggingConfigurationTests(unittest.TestCase):
 
 
 class DaemonMainTests(unittest.TestCase):
+
+    def test_default_ipc_and_daemon_notification_config(self):
+        self.assertTrue(get_ipc_enabled({}))
+        self.assertTrue(get_daemon_notifications_enabled({}))
+        self.assertEqual(get_daemon_notification_min_severity({}), 3)
+        self.assertEqual(get_daemon_notification_cooldown({}), 60.0)
+
+    def test_custom_ipc_and_daemon_notification_config(self):
+        env = {
+            "HELIX_IPC_ENABLED": "false",
+            "HELIX_DAEMON_NOTIFICATIONS_ENABLED": "0",
+            "HELIX_DAEMON_NOTIFICATION_MIN_SEVERITY": "2",
+            "HELIX_DAEMON_NOTIFICATION_COOLDOWN": "15.5",
+        }
+
+        self.assertFalse(get_ipc_enabled(env))
+        self.assertFalse(get_daemon_notifications_enabled(env))
+        self.assertEqual(get_daemon_notification_min_severity(env), 2)
+        self.assertEqual(get_daemon_notification_cooldown(env), 15.5)
+
+    def test_invalid_ipc_and_daemon_notification_config_raises(self):
+        with self.assertRaises(ValueError):
+            get_ipc_enabled({
+                "HELIX_IPC_ENABLED": "maybe",
+            })
+
+        with self.assertRaises(ValueError):
+            get_daemon_notifications_enabled({
+                "HELIX_DAEMON_NOTIFICATIONS_ENABLED": "maybe",
+            })
+
+        with self.assertRaises(ValueError):
+            get_daemon_notification_min_severity({
+                "HELIX_DAEMON_NOTIFICATION_MIN_SEVERITY": "9",
+            })
+
+        with self.assertRaises(ValueError):
+            get_daemon_notification_cooldown({
+                "HELIX_DAEMON_NOTIFICATION_COOLDOWN": "-5",
+            })
 
     @patch("helix.daemon.main.DaemonSupervisor")
     @patch("helix.daemon.main.configure_logging")
