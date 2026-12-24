@@ -195,6 +195,56 @@ class EventQueryServiceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.queries.get_event_rate_buckets(0, 10, max_priority=8)
 
+    def test_exclude_units_event_context_and_dashboard_summary(self):
+        # Insert a NULL-unit kernel-like event to ensure exclude_units preserves NULLs.
+        self.db.store_event(
+            SystemEvent(
+                source="journald.system",
+                event_type="journal.entry",
+                timestamp_us=2_100_000,
+                message="Kernel log without unit",
+                priority=2,
+                unit=None,
+                journal_cursor="c-null",
+            )
+        )
+        filtered = self.queries.query_events(
+            EventFilter(exclude_units=("pipewire.service",))
+        )
+        self.assertEqual(len(filtered), 3)
+        self.assertNotIn("pipewire.service", [e["unit"] for e in filtered])
+
+        # Event context returns surrounding events chronologically.
+        self.assertIsNone(self.queries.get_event_context(999))
+        ctx = self.queries.get_event_context(event_id=2, window_seconds=1, include_raw_fields=False)
+        self.assertIsNotNone(ctx)
+        assert ctx is not None
+        self.assertEqual(ctx["anchor"]["id"], 2)
+        self.assertEqual([e["id"] for e in ctx["events"]], [1, 2, 4, 3])
+        self.assertNotIn("raw_fields", ctx["events"][0])
+
+        with self.assertRaises(ValueError):
+            self.queries.get_event_context(2, window_seconds=-1)
+        with self.assertRaises(ValueError):
+            self.queries.get_event_context(2, limit=0)
+
+        # Dashboard summary aggregates priority counts, top units, and hourly buckets.
+        summary = self.queries.get_dashboard_summary(
+            window_hours=24,
+            now_us=3_500_000,
+            max_error_priority=3,
+        )
+        self.assertEqual(summary["total_events"], 4)
+        self.assertEqual(summary["priority_counts"], {2: 2, 3: 1, 6: 1})
+        self.assertEqual(len(summary["hourly_total_buckets"]), 1)
+        self.assertEqual(summary["hourly_error_buckets"][0]["count"], 3)
+        self.assertEqual(len(summary["top_error_units"]), 2)
+
+        with self.assertRaises(ValueError):
+            self.queries.get_dashboard_summary(window_hours=0)
+        with self.assertRaises(ValueError):
+            self.queries.get_dashboard_summary(max_error_priority=9)
+
 
 if __name__ == "__main__":
     unittest.main()

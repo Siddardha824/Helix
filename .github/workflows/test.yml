@@ -1,0 +1,29 @@
+name: tests
+
+on:
+  # Run manually from the GitHub Actions tab for any branch.
+  workflow_dispatch:
+
+  # Run on a PR only when you explicitly apply the "run-tests" label.
+  # Never use pull_request_target on a self-hosted runner.
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.label.name == 'run-tests'
+    runs-on: self-hosted
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run unit tests
+        run: make test

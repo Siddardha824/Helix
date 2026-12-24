@@ -1,26 +1,42 @@
 # Helix
 
-Helix is an intelligent Linux system assistant.
+Helix is an independent native Linux system assistant.
 
-Its goal is to monitor, understand, diagnose, and maintain Linux systems.
+Its goal is to monitor, understand, diagnose, and maintain Linux systems — using Python standard library and native OS packages (`python-systemd`, optional `pyside6` and `libnotify`), with no `pip` or virtual environment required.
 
-## Initial platform
+## Platform
 
 - Arch Linux
 - systemd
 - Python 3.14+
-- SQLite
+- SQLite (WAL + FTS5)
 
-## Phase 1
+## Current Status
 
-Build a reliable system event collection and storage foundation.
+- **Phases 1–4**: Complete — journald ingestion, SQLite WAL/FTS5 storage with retention, rule-based diagnostics, Unix socket IPC, and desktop notifications.
+- **Phase 4.5**: Complete — unified TOML config (`/etc/helix/config.toml` + `~/.config/helix/config.toml` + `HELIX_*` overrides), native `bin/helixd` launcher, `Makefile` installer, clean user & hardened system systemd units, read-only DB mode, and dashboard/context query helpers.
 
-## Development
+## Development & Installation
 
-Activate the development environment:
+Run tests directly with system Python:
 
-    source .venv/bin/activate
+    make test
 
-Run tests:
+Run daemon from checkout:
 
-    PYTHONPATH=src python -m unittest discover -s tests -v
+    ./bin/helixd
+
+Install as a standalone Linux app (defaults to `/usr` and `/etc/helix`):
+
+    sudo make install
+    systemctl --user enable --now helix.service
+
+Or run as a hardened system daemon:
+
+    sudo systemd-sysusers
+    sudo systemd-tmpfiles --create
+    sudo systemctl enable --now helix.service
+
+Remove installed files (preserves `/etc/helix/config.toml`):
+
+    sudo make uninstall

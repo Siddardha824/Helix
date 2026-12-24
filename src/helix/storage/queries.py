@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ class EventFilter:
     priorities: tuple[int, ...] | None = None
     max_priority: int | None = None
     units: tuple[str, ...] | None = None
+    exclude_units: tuple[str, ...] | None = None
     boot_id: str | None = None
     start_us: int | None = None
     end_us: int | None = None
@@ -110,6 +112,11 @@ class EventQueryService:
             placeholders = ",".join("?" for _ in f.units)
             clauses.append(f"e.unit IN ({placeholders})")
             params.extend(f.units)
+
+        if f.exclude_units:
+            placeholders = ",".join("?" for _ in f.exclude_units)
+            clauses.append(f"(e.unit IS NULL OR e.unit NOT IN ({placeholders}))")
+            params.extend(f.exclude_units)
 
         if f.boot_id is not None:
             clauses.append("e.boot_id = ?")
@@ -335,4 +342,113 @@ class EventQueryService:
             "size_bytes": size_bytes,
             "collectors": collectors,
             "internal_state": internal_state,
+        }
+
+    def get_event_context(
+        self,
+        event_id: int,
+        window_seconds: int = 30,
+        limit: int = 200,
+        include_raw_fields: bool = False,
+    ) -> dict[str, Any] | None:
+        """
+        Return an event and surrounding logs within ±window_seconds.
+
+        Events are ordered chronologically (timestamp_us ASC, id ASC).
+        """
+        if window_seconds < 0:
+            raise ValueError("window_seconds cannot be negative")
+        if not 1 <= limit <= 2000:
+            raise ValueError("limit must be between 1 and 2000")
+
+        select_cols = (
+            f"{self._BASE_COLUMNS}, e.raw_fields_json"
+            if include_raw_fields
+            else self._BASE_COLUMNS
+        )
+        window_us = window_seconds * 1_000_000
+
+        with self.database._lock:
+            anchor_row = self.database._connection.execute(
+                f"SELECT {select_cols} FROM events e WHERE e.id = ?",
+                (event_id,),
+            ).fetchone()
+            if anchor_row is None:
+                return None
+
+            anchor_ts = int(anchor_row["timestamp_us"])
+            rows = self.database._connection.execute(
+                f"""
+                SELECT {select_cols}
+                FROM events e
+                WHERE e.timestamp_us >= ? AND e.timestamp_us <= ?
+                ORDER BY e.timestamp_us ASC, e.id ASC
+                LIMIT ?
+                """,
+                (max(0, anchor_ts - window_us), anchor_ts + window_us, limit),
+            ).fetchall()
+
+        return {
+            "anchor": self._deserialize_row(
+                anchor_row, include_raw_fields=include_raw_fields
+            ),
+            "window_seconds": window_seconds,
+            "events": [
+                self._deserialize_row(row, include_raw_fields=include_raw_fields)
+                for row in rows
+            ],
+        }
+
+    def get_dashboard_summary(
+        self,
+        window_hours: int = 24,
+        now_us: int | None = None,
+        max_error_priority: int = 3,
+        top_units_limit: int = 10,
+    ) -> dict[str, Any]:
+        """Return aggregated dashboard metrics over the trailing window_hours."""
+        if window_hours < 1:
+            raise ValueError("window_hours must be at least 1")
+        if not 0 <= max_error_priority <= 7:
+            raise ValueError("max_error_priority must be between 0 and 7")
+        if not 1 <= top_units_limit <= 100:
+            raise ValueError("top_units_limit must be between 1 and 100")
+
+        end_us = time.time_ns() // 1000 if now_us is None else now_us
+        start_us = max(0, end_us - window_hours * 3_600_000_000)
+        hour_us = 3_600_000_000
+
+        priority_counts = self.get_priority_counts(start_us=start_us, end_us=end_us)
+        top_error_units = self.get_top_error_units(
+            max_priority=max_error_priority,
+            start_us=start_us,
+            limit=top_units_limit,
+        )
+        hourly_total = self.get_event_rate_buckets(
+            start_us=start_us,
+            end_us=end_us,
+            bucket_size_us=hour_us,
+        )
+        hourly_errors = self.get_event_rate_buckets(
+            start_us=start_us,
+            end_us=end_us,
+            bucket_size_us=hour_us,
+            max_priority=max_error_priority,
+        )
+        return {
+            "window_hours": window_hours,
+            "start_us": start_us,
+            "end_us": end_us,
+            "total_events": sum(priority_counts.values()),
+            "priority_counts": priority_counts,
+            "top_error_units": [
+                {"unit": unit, "count": count} for unit, count in top_error_units
+            ],
+            "hourly_total_buckets": [
+                {"bucket_us": ts, "count": count} for ts, count in hourly_total
+            ],
+            "hourly_error_buckets": [
+                {"bucket_us": ts, "count": count} for ts, count in hourly_errors
+            ],
+            "storage": self.get_storage_stats(),
         }

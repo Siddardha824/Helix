@@ -6,6 +6,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import quote
 
 from helix.core.events import SystemEvent
 
@@ -93,6 +94,39 @@ class Database:
         except Exception:
             self._connection.close()
             raise
+
+    @classmethod
+    def open_readonly(cls, database_path: str | Path) -> "Database":
+        """
+        Open an existing Helix database strictly read-only (no migrations/writes).
+
+        Safe for GUI/CLI readers running alongside the daemon in WAL mode.
+        """
+        path = Path(database_path).expanduser().resolve()
+        if not path.exists():
+            raise FileNotFoundError(f"Database not found: {path}")
+
+        instance = cls.__new__(cls)
+        instance.database_path = str(path)
+        instance._lock = threading.RLock()
+
+        uri = f"file:{quote(str(path))}?mode=ro"
+        instance._connection = sqlite3.connect(
+            uri,
+            uri=True,
+            timeout=10.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        instance._connection.row_factory = sqlite3.Row
+        try:
+            with instance._lock:
+                instance._connection.execute("PRAGMA busy_timeout = 10000")
+                instance._connection.execute("PRAGMA query_only = ON")
+        except Exception:
+            instance._connection.close()
+            raise
+        return instance
 
     def initialize(self) -> None:
         """Create or migrate the database schema to SCHEMA_VERSION."""

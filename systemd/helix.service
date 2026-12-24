@@ -1,29 +1,25 @@
 [Unit]
-Description=Helix Linux System Assistant
+Description=Helix Linux System Assistant (System Daemon)
 After=local-fs.target systemd-journald.service
-RequiresMountsFor=/home/bsr/Projects/Helix
 
 [Service]
 Type=simple
 
-User=bsr
-Group=bsr
+User=helix
+Group=helix
 SupplementaryGroups=systemd-journal
 
-WorkingDirectory=/home/bsr/Projects/Helix
+StateDirectory=helix
+StateDirectoryMode=0750
+RuntimeDirectory=helix
+RuntimeDirectoryMode=0750
 
-Environment=HOME=/home/bsr
-Environment=PYTHONPATH=/home/bsr/Projects/Helix/src
-Environment=HELIX_LOG_LEVEL=INFO
 Environment=PYTHONUNBUFFERED=1
-Environment=XDG_RUNTIME_DIR=/run/user/1000
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
-Environment=HELIX_SOCKET_PATH=/run/user/1000/helix/helix.sock
-Environment=HELIX_DAEMON_NOTIFICATIONS_ENABLED=true
-Environment=HELIX_DAEMON_NOTIFICATION_MIN_SEVERITY=3
-Environment=HELIX_DAEMON_NOTIFICATION_COOLDOWN=60
+Environment=HELIX_DATABASE_PATH=/var/lib/helix/helix.db
+Environment=HELIX_SOCKET_PATH=/run/helix/helix.sock
+Environment=HELIX_DAEMON_NOTIFICATIONS_ENABLED=false
 
-ExecStart=/home/bsr/Projects/Helix/.venv/bin/python -m helix.daemon.main
+ExecStart=/usr/bin/helixd
 
 Restart=on-failure
 RestartSec=5
@@ -35,7 +31,8 @@ UMask=0077
 
 PrivateTmp=true
 NoNewPrivileges=true
-ProtectSystem=full
+ProtectSystem=strict
+ProtectHome=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true

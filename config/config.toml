@@ -1,0 +1,26 @@
+# Helix system-wide default configuration (/etc/helix/config.toml).
+# Per-user overrides belong in ~/.config/helix/config.toml.
+# HELIX_* environment variables take highest precedence.
+
+[daemon]
+log_level = "INFO"
+
+[storage]
+# database_path = "~/.local/share/helix/helix.db"
+# Set retention_days = 0 to disable automatic event pruning.
+retention_days = 30
+
+[diagnostics]
+enabled = true
+# Template instance IDs are normalized automatically (e.g. foo@123.service -> foo@.service).
+ignored_units = []
+
+[ipc]
+enabled = true
+# socket_path = "/run/user/1000/helix/helix.sock"
+
+[notifications]
+enabled = true
+# Syslog severity threshold: 0=Emergency, 1=Alert, 2=Critical, 3=Error, 4=Warning.
+min_severity = 3
+cooldown_seconds = 60.0

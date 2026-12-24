@@ -178,6 +178,19 @@ class TestDatabase(unittest.TestCase):
         ).fetchall()
         self.assertEqual(old_rows, [])
 
+    def test_open_readonly_prevents_writes_and_missing_file_fails(self):
+        import sqlite3
+
+        missing = Path(self.temp_dir.name) / "does-not-exist.db"
+        with self.assertRaises(FileNotFoundError):
+            Database.open_readonly(missing)
+
+        self.database.store_event(self.create_event(message="readable"))
+        with Database.open_readonly(self.database_path) as ro_db:
+            self.assertEqual(ro_db.get_event_count(), 1)
+            with self.assertRaises(sqlite3.OperationalError):
+                ro_db.store_event(self.create_event(message="should fail"))
+
 
 if __name__ == "__main__":
     unittest.main()

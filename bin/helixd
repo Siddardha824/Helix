@@ -1,0 +1,18 @@
+#!/usr/bin/python3 -s
+"""Native executable launcher for the Helix daemon."""
+
+import sys
+from pathlib import Path
+
+_INSTALLED_LIB = Path("/usr/lib/helix")
+_REPO_SRC = Path(__file__).resolve().parent.parent / "src"
+
+if (_REPO_SRC / "helix").is_dir():
+    sys.path.insert(0, str(_REPO_SRC))
+elif _INSTALLED_LIB.is_dir():
+    sys.path.insert(0, str(_INSTALLED_LIB))
+
+from helix.daemon.main import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -8,6 +8,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
+from helix.core.config import load_config
 from helix.daemon.supervisor import DaemonSupervisor
 from helix.ipc.protocol import get_socket_path
 
@@ -161,16 +162,48 @@ def main() -> int:
 
     try:
         configure_logging()
+        config = load_config()
         database_path = get_database_path()
-        retention_days = get_retention_days()
-        enable_diagnostics = get_diagnostics_enabled()
-        enable_ipc = get_ipc_enabled()
-        socket_path = get_socket_path() if enable_ipc else None
-        enable_daemon_notifications = get_daemon_notifications_enabled()
-        daemon_notification_min_severity = (
-            get_daemon_notification_min_severity()
+        retention_days = (
+            config.retention_days
+            if config.config_files_loaded or "HELIX_RETENTION_DAYS" in os.environ
+            else get_retention_days()
         )
-        daemon_notification_cooldown = get_daemon_notification_cooldown()
+        enable_diagnostics = (
+            config.diagnostics_enabled
+            if config.config_files_loaded or "HELIX_DIAGNOSTICS_ENABLED" in os.environ
+            else get_diagnostics_enabled()
+        )
+        enable_ipc = (
+            config.ipc_enabled
+            if config.config_files_loaded or "HELIX_IPC_ENABLED" in os.environ
+            else get_ipc_enabled()
+        )
+        socket_path = (
+            config.socket_path
+            if config.config_files_loaded or "HELIX_SOCKET_PATH" in os.environ
+            else (get_socket_path() if enable_ipc else None)
+        )
+        enable_daemon_notifications = (
+            config.daemon_notifications_enabled
+            if config.config_files_loaded or "HELIX_DAEMON_NOTIFICATIONS_ENABLED" in os.environ
+            else get_daemon_notifications_enabled()
+        )
+        daemon_notification_min_severity = (
+            config.daemon_notification_min_severity
+            if config.config_files_loaded or "HELIX_DAEMON_NOTIFICATION_MIN_SEVERITY" in os.environ
+            else get_daemon_notification_min_severity()
+        )
+        daemon_notification_cooldown = (
+            config.daemon_notification_cooldown
+            if config.config_files_loaded or "HELIX_DAEMON_NOTIFICATION_COOLDOWN" in os.environ
+            else get_daemon_notification_cooldown()
+        )
+        if config.config_files_loaded and "HELIX_LOG_LEVEL" not in os.environ:
+            configure_logging({"HELIX_LOG_LEVEL": config.log_level})
+        if config.config_files_loaded and "HELIX_DATABASE_PATH" not in os.environ:
+            database_path = config.database_path
+        ignored_units = config.ignored_units
 
     except ValueError as exc:
         print(
@@ -188,16 +221,19 @@ def main() -> int:
                 exist_ok=True,
             )
 
-        logger.info(
-            "Using database: %s",
-            database_path,
-        )
+        logger.info("Using database: %s", database_path)
+        if config.config_files_loaded:
+            logger.info(
+                "Loaded config: %s",
+                ", ".join(str(p) for p in config.config_files_loaded),
+            )
 
         supervisor = DaemonSupervisor(
             database_path=database_path,
             logger=logger,
             retention_days=retention_days,
             enable_diagnostics=enable_diagnostics,
+            ignored_units=ignored_units,
             socket_path=socket_path,
             enable_ipc=enable_ipc,
             enable_daemon_notifications=enable_daemon_notifications,

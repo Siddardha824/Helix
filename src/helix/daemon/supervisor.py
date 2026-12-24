@@ -40,6 +40,7 @@ class DaemonSupervisor:
         shutdown_timeout: float | None = 30.0,
         retention_days: int | None = 30,
         enable_diagnostics: bool = True,
+        ignored_units: tuple[str, ...] | list[str] = (),
         socket_path: str | Path | None = None,
         enable_ipc: bool = True,
         enable_daemon_notifications: bool = True,
@@ -59,6 +60,7 @@ class DaemonSupervisor:
         self.shutdown_timeout = shutdown_timeout
         self.retention_days = retention_days
         self.enable_diagnostics = enable_diagnostics
+        self.ignored_units = tuple(ignored_units)
         self.socket_path = (
             Path(socket_path) if socket_path is not None else None
         )
@@ -209,6 +211,7 @@ class DaemonSupervisor:
                 engine = DiagnosticsEngine(
                     alert_store=alert_store,
                     on_new_alert=self._handle_new_alert,
+                    ignored_units=self.ignored_units,
                     logger=self.logger,
                 )
                 self.diagnostics_worker = DiagnosticsWorker(
