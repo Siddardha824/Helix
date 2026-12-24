@@ -79,16 +79,20 @@ class Database:
 
         self._connection.row_factory = sqlite3.Row
 
-        with self._lock:
-            self._connection.execute("PRAGMA foreign_keys = ON")
-            self._connection.execute("PRAGMA busy_timeout = 10000")
+        try:
+            with self._lock:
+                self._connection.execute("PRAGMA foreign_keys = ON")
+                self._connection.execute("PRAGMA busy_timeout = 10000")
 
-            if self.database_path != ":memory:":
-                self._connection.execute("PRAGMA journal_mode = WAL")
-                self._connection.execute("PRAGMA synchronous = NORMAL")
-                self._connection.execute("PRAGMA auto_vacuum = INCREMENTAL")
+                if self.database_path != ":memory:":
+                    self._connection.execute("PRAGMA journal_mode = WAL")
+                    self._connection.execute("PRAGMA synchronous = NORMAL")
+                    self._connection.execute("PRAGMA auto_vacuum = INCREMENTAL")
 
-            self.initialize()
+                self.initialize()
+        except Exception:
+            self._connection.close()
+            raise
 
     def initialize(self) -> None:
         """Create or migrate the database schema to SCHEMA_VERSION."""
@@ -218,10 +222,8 @@ class Database:
                 VALUES (new.id, new.message, COALESCE(new.unit, ''));
             END;
 
-            -- Backfill FTS5 index for any pre-existing v1 rows.
-            INSERT INTO events_fts(rowid, message, unit)
-            SELECT id, message, COALESCE(unit, '')
-            FROM events;
+            -- Rebuild FTS5 index idempotently for any pre-existing v1 rows.
+            INSERT INTO events_fts(events_fts) VALUES('rebuild');
 
             CREATE TABLE IF NOT EXISTS alerts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -319,7 +321,7 @@ class Database:
             return 0
 
         inserted_count = 0
-        last_inserted_event: SystemEvent | None = None
+        last_by_source: dict[str, str] = {}
 
         with self._lock:
             connection = self._connection
@@ -360,12 +362,13 @@ class Database:
                     inserted_count += 1
 
                     if event.journal_cursor is not None:
-                        last_inserted_event = event
+                        last_by_source[event.source] = event.journal_cursor
 
-                # Update the checkpoint once, after all inserts.
+                # Update each source checkpoint once, after all inserts.
                 # It is committed atomically with the batch.
-                if last_inserted_event is not None:
-                    connection.execute(
+                if last_by_source:
+                    now_us = time.time_ns() // 1000
+                    connection.executemany(
                         """
                         INSERT INTO collector_state (
                             collector_name,
@@ -379,11 +382,10 @@ class Database:
                             last_cursor = excluded.last_cursor,
                             updated_at_us = excluded.updated_at_us
                         """,
-                        (
-                            last_inserted_event.source,
-                            last_inserted_event.journal_cursor,
-                            time.time_ns() // 1000,
-                        ),
+                        [
+                            (source, cursor, now_us)
+                            for source, cursor in last_by_source.items()
+                        ],
                     )
 
                 connection.execute("COMMIT")

@@ -25,11 +25,11 @@ def get_socket_path(
     """
     env = os.environ if environ is None else environ
 
-    configured = env.get("HELIX_SOCKET_PATH")
+    configured = env.get("HELIX_SOCKET_PATH", "").strip()
     if configured:
         return Path(configured).expanduser()
 
-    runtime_dir = env.get("XDG_RUNTIME_DIR")
+    runtime_dir = env.get("XDG_RUNTIME_DIR", "").strip()
     if runtime_dir:
         return Path(runtime_dir).expanduser() / "helix" / "helix.sock"
 
@@ -42,9 +42,13 @@ def encode_message(payload: Mapping[str, Any]) -> bytes:
         payload,
         default=_json_default,
         ensure_ascii=False,
+        allow_nan=False,
         separators=(",", ":"),
     )
-    return (raw + "\n").encode("utf-8")
+    encoded = (raw + "\n").encode("utf-8")
+    if len(encoded) > MAX_MESSAGE_BYTES:
+        raise ValueError("IPC message exceeds maximum allowed size")
+    return encoded
 
 
 def decode_message(line: bytes) -> dict[str, Any]:

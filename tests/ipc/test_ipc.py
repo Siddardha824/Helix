@@ -57,6 +57,12 @@ class ProtocolTests(unittest.TestCase):
             decode_message(b"x" * (MAX_MESSAGE_BYTES + 1))
         with self.assertRaises(ValueError):
             decode_message(b"[1, 2, 3]\n")
+        with self.assertRaises(ValueError):
+            encode_message({"bad": float("nan")})
+        self.assertEqual(
+            get_socket_path({"HELIX_SOCKET_PATH": "  ", "XDG_RUNTIME_DIR": "/run/user/1000"}),
+            Path("/run/user/1000/helix/helix.sock"),
+        )
 
 
 class IPCServerClientTests(unittest.TestCase):
@@ -305,6 +311,32 @@ class IPCServerClientTests(unittest.TestCase):
         self.assertEqual(self.server.broadcast_alert(99, match), 0)
         with self.server._lock:
             self.assertNotIn(dead, self.server._alert_subscribers)
+
+    def test_bool_ids_rejected_and_oversize_request_closes_cleanly(self):
+        import socket
+        from helix.ipc.protocol import MAX_MESSAGE_BYTES
+
+        with self.assertRaises(IPCError):
+            self.client.request("acknowledge_alert", {"alert_id": True})
+        with self.assertRaises(IPCError):
+            self.client.request("list_alerts", {"limit": False})
+        with self.assertRaises(ValueError):
+            IPCServer(
+                socket_path=self.socket_path,
+                alert_store=self.alert_store,
+                query_service=self.query_service,
+                max_clients=0,
+            )
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.0)
+            sock.connect(str(self.socket_path))
+            # Send oversize chunk with no newline; server must reject and close.
+            sock.sendall(b"a" * (MAX_MESSAGE_BYTES + 16))
+            resp = decode_message(sock.recv(4096))
+            self.assertFalse(resp["ok"])
+            self.assertIn("maximum allowed size", resp["error"])
+            self.assertEqual(sock.recv(1024), b"")
 
 
 class SupervisorPhase4WiringTests(unittest.TestCase):

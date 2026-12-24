@@ -53,7 +53,7 @@ class RetentionWorker:
         deleted = self.database.prune_events_before(cutoff_us)
 
         if deleted > 0:
-            self.database.incremental_vacuum()
+            self.database.incremental_vacuum(pages=2000)
             self.logger.info(
                 "Pruned %d events older than %d days",
                 deleted,

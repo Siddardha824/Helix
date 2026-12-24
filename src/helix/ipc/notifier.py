@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -38,8 +39,8 @@ class DesktopNotifier:
     ) -> None:
         if not 0 <= min_severity <= 7:
             raise ValueError("min_severity must be between 0 and 7")
-        if cooldown_seconds < 0:
-            raise ValueError("cooldown_seconds cannot be negative")
+        if not math.isfinite(cooldown_seconds) or cooldown_seconds < 0:
+            raise ValueError("cooldown_seconds must be finite and non-negative")
 
         self.enabled = enabled
         self.min_severity = min_severity
@@ -87,6 +88,11 @@ class DesktopNotifier:
         now = self.clock()
 
         with self._lock:
+            if len(self._last_notified) > 512:
+                cutoff = now - self.cooldown_seconds
+                self._last_notified = {
+                    k: ts for k, ts in self._last_notified.items() if ts > cutoff
+                }
             last = self._last_notified.get(key)
             if last is not None and (now - last) < self.cooldown_seconds:
                 return False
@@ -103,6 +109,7 @@ class DesktopNotifier:
             self.app_name,
             "--urgency",
             urgency,
+            "--",
             f"Helix Alert #{alert_id}: {match.title}",
             body,
         ]
@@ -115,8 +122,14 @@ class DesktopNotifier:
                     result.returncode,
                     (result.stderr or "").strip(),
                 )
+                with self._lock:
+                    if self._last_notified.get(key) == now:
+                        self._last_notified.pop(key, None)
                 return False
             return True
         except Exception:
             self.logger.exception("Failed to dispatch desktop notification")
+            with self._lock:
+                if self._last_notified.get(key) == now:
+                    self._last_notified.pop(key, None)
             return False

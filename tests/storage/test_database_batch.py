@@ -127,6 +127,16 @@ class DatabaseBatchTests(unittest.TestCase):
         self.assertEqual(self.database.get_event_count(), 0)
         self.assertIsNone(self.database.get_last_cursor("journald.system"))
 
+    def test_mixed_source_batch_updates_each_source_checkpoint(self):
+        events = [
+            self.make_event(1, source="journald.system"),
+            self.make_event(2, source="journald.user"),
+            self.make_event(3, source="journald.system"),
+        ]
+        self.assertEqual(self.database.store_events(events), 3)
+        self.assertEqual(self.database.get_last_cursor("journald.system"), "cursor-3")
+        self.assertEqual(self.database.get_last_cursor("journald.user"), "cursor-2")
+
 
 if __name__ == "__main__":
     unittest.main()

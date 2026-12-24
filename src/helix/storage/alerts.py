@@ -114,6 +114,8 @@ class AlertStore:
                         match.sample_event_id,
                     ),
                 )
+                if cursor.lastrowid is None:
+                    raise RuntimeError("SQLite did not return an alert ID")
                 alert_id = int(cursor.lastrowid)
                 conn.execute("COMMIT")
                 return alert_id, True
@@ -142,6 +144,10 @@ class AlertStore:
         """List alerts ordered by most recently seen."""
         if status is not None and status not in VALID_ALERT_STATUSES:
             raise ValueError(f"Invalid alert status: {status!r}")
+        if max_severity is not None and (
+            isinstance(max_severity, bool) or not 0 <= max_severity <= 7
+        ):
+            raise ValueError("max_severity must be between 0 and 7")
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
 

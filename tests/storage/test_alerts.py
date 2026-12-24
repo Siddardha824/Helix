@@ -89,6 +89,10 @@ class AlertStoreTests(unittest.TestCase):
             self.store.list_alerts(limit=0)
         with self.assertRaises(ValueError):
             self.store.list_alerts(limit=1001)
+        with self.assertRaises(ValueError):
+            self.store.list_alerts(max_severity=8)
+        with self.assertRaises(ValueError):
+            self.store.list_alerts(max_severity=True)
 
         self.store.record_alert(AlertMatch(
             rule_id="r1", severity=1, title="t1", summary="s1",

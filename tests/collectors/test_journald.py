@@ -288,6 +288,29 @@ class JournalCollectorTests(unittest.TestCase):
         self.assertEqual(reader.waits, 2)
         self.assertEqual(progress, [(2, 2), (3, 3)])
 
+    def test_malformed_entry_skipped_and_batch_size_one_with_prefetch(self):
+        good1 = self.make_entry(0)
+        bad = {"MESSAGE": "missing timestamp", "__CURSOR": "bad-cursor"}
+        good2 = self.make_entry(1)
+        collector = JournalCollector(self.database, scope="system", batch_size=1)
+        inserted = collector.collect_once(FakeReader([good1, bad, good2]))
+        self.assertEqual(inserted, 2)
+        self.assertEqual(self.database.get_event_count(), 2)
+
+        # Verify custom reader_factory works without importing systemd.journal.
+        import sys
+        from unittest.mock import patch
+
+        with patch.dict(sys.modules, {"systemd": None}):
+            custom_reader = FakeReader([self.make_entry(2)])
+            custom = JournalCollector(
+                self.database,
+                scope="user",
+                batch_size=1,
+                reader_factory=lambda _flags: custom_reader,
+            )
+            self.assertEqual(custom.collect_once(), 1)
+
 
 class JournalHelperTests(unittest.TestCase):
     def test_decode_variants(self):

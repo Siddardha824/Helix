@@ -37,13 +37,23 @@ class EventQueryService:
     def __init__(self, database: Database) -> None:
         self.database = database
 
+    _BASE_COLUMNS = (
+        "e.id, e.source, e.event_type, e.timestamp_us, e.message, "
+        "e.priority, e.boot_id, e.hostname, e.pid, e.uid, e.gid, "
+        "e.comm, e.exe, e.unit, e.journal_cursor"
+    )
+
     @staticmethod
-    def _deserialize_row(row: Any) -> dict[str, Any]:
+    def _deserialize_row(
+        row: Any,
+        include_raw_fields: bool = True,
+    ) -> dict[str, Any]:
         event = dict(row)
-        event["raw_fields"] = json.loads(
-            event.pop("raw_fields_json"),
-            object_hook=_json_object_hook,
-        )
+        if include_raw_fields:
+            event["raw_fields"] = json.loads(
+                event.pop("raw_fields_json"),
+                object_hook=_json_object_hook,
+            )
         return event
 
     def query_events(
@@ -52,6 +62,7 @@ class EventQueryService:
         limit: int = 100,
         before_id: int | None = None,
         after_id: int | None = None,
+        include_raw_fields: bool = True,
     ) -> list[dict[str, Any]]:
         """
         Query events with keyset pagination, ordered newest-first (id DESC).
@@ -61,6 +72,7 @@ class EventQueryService:
             limit: Maximum number of rows to return (1..5000).
             before_id: Return events with id < before_id (scroll older).
             after_id: Return events with id > after_id (tail newer).
+            include_raw_fields: When False, skip reading/parsing raw_fields_json.
         """
         if not 1 <= limit <= 5000:
             raise ValueError("limit must be between 1 and 5000")
@@ -119,9 +131,14 @@ class EventQueryService:
             clauses.append("e.id > ?")
             params.append(after_id)
 
+        select_cols = (
+            f"{self._BASE_COLUMNS}, e.raw_fields_json"
+            if include_raw_fields
+            else self._BASE_COLUMNS
+        )
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
-            SELECT e.*
+            SELECT {select_cols}
             {from_clause}
             {where_sql}
             ORDER BY e.id DESC
@@ -132,10 +149,15 @@ class EventQueryService:
         with self.database._lock:
             rows = self.database._connection.execute(sql, params).fetchall()
 
-        return [self._deserialize_row(row) for row in rows]
+        return [
+            self._deserialize_row(row, include_raw_fields=include_raw_fields)
+            for row in rows
+        ]
 
     def get_distinct_units(self, limit: int = 200) -> list[str]:
         """Return distinct non-null systemd units ordered alphabetically."""
+        if not 1 <= limit <= 5000:
+            raise ValueError("limit must be between 1 and 5000")
         with self.database._lock:
             rows = self.database._connection.execute(
                 """
@@ -151,6 +173,8 @@ class EventQueryService:
 
     def get_distinct_boots(self, limit: int = 50) -> list[str]:
         """Return distinct boot IDs ordered by most recent event."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
         with self.database._lock:
             rows = self.database._connection.execute(
                 """
@@ -201,6 +225,10 @@ class EventQueryService:
         limit: int = 10,
     ) -> list[tuple[str, int]]:
         """Return top units by high-severity event count."""
+        if not 0 <= max_priority <= 7:
+            raise ValueError("max_priority must be between 0 and 7")
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
         clauses = [
             "unit IS NOT NULL",
             "priority IS NOT NULL",
@@ -237,6 +265,8 @@ class EventQueryService:
         """Return (bucket_start_us, count) pairs for timeline/sparkline charts."""
         if bucket_size_us <= 0:
             raise ValueError("bucket_size_us must be positive")
+        if max_priority is not None and not 0 <= max_priority <= 7:
+            raise ValueError("max_priority must be between 0 and 7")
 
         clauses = ["timestamp_us >= ?", "timestamp_us <= ?"]
         params: list[Any] = [start_us, end_us]
@@ -278,13 +308,31 @@ class EventQueryService:
                 "SELECT collector_name, last_cursor, updated_at_us FROM collector_state"
             ).fetchall()
 
-        db_path = Path(self.database.database_path)
-        size_bytes = db_path.stat().st_size if db_path.exists() else 0
+        size_bytes = 0
+        if self.database.database_path != ":memory:":
+            db_path = Path(self.database.database_path)
+            for candidate in (
+                db_path,
+                Path(f"{db_path}-wal"),
+                Path(f"{db_path}-shm"),
+            ):
+                if candidate.exists():
+                    size_bytes += candidate.stat().st_size
+
+        collectors: list[dict[str, Any]] = []
+        internal_state: list[dict[str, Any]] = []
+        for row in checkpoints:
+            entry = dict(row)
+            if str(entry["collector_name"]).startswith("diagnostics."):
+                internal_state.append(entry)
+            else:
+                collectors.append(entry)
 
         return {
             "total_events": bounds["total_events"],
             "oldest_us": bounds["oldest_us"],
             "newest_us": bounds["newest_us"],
             "size_bytes": size_bytes,
-            "collectors": [dict(row) for row in checkpoints],
+            "collectors": collectors,
+            "internal_state": internal_state,
         }

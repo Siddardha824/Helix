@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 
 from datetime import datetime, timedelta, timezone
@@ -134,6 +135,8 @@ class JournalCollector:
         )
 
         self.reader_factory = reader_factory or self._default_reader_factory
+        self._custom_reader_factory = reader_factory is not None
+        self.logger = logging.getLogger(__name__)
 
     @staticmethod
     def _default_reader_factory(flags: int) -> Any:
@@ -142,6 +145,19 @@ class JournalCollector:
         return journal.Reader(flags=flags)
 
     def _create_reader(self) -> Any:
+        if self._custom_reader_factory:
+            try:
+                from systemd import journal
+
+                flag = (
+                    journal.SYSTEM
+                    if self.scope == "system"
+                    else journal.CURRENT_USER
+                )
+            except ImportError:
+                flag = 0 if self.scope == "system" else 1
+            return self.reader_factory(flag)
+
         from systemd import journal
 
         flag = (
@@ -183,6 +199,8 @@ class JournalCollector:
         self,
         entry: Mapping[str, Any],
     ) -> SystemEvent:
+        if "__REALTIME_TIMESTAMP" not in entry:
+            raise KeyError("Journal entry missing __REALTIME_TIMESTAMP")
         cursor = _decode(entry.get("__CURSOR"))
         timestamp = _timestamp_to_us(
             entry["__REALTIME_TIMESTAMP"]
@@ -266,32 +284,45 @@ class JournalCollector:
         prefetched = self._position_reader(reader)
 
         if prefetched is not None:
-            batch.append(self._entry_to_event(prefetched))
-            processed_count += 1
+            try:
+                batch.append(self._entry_to_event(prefetched))
+            except (KeyError, TypeError, ValueError) as exc:
+                self.logger.warning("Skipping malformed journal entry: %s", exc)
 
-        while max_entries is None or processed_count < max_entries:
+        while max_entries is None or (processed_count + len(batch)) < max_entries:
             assert reader is not None
+            if len(batch) >= self.batch_size:
+                processed_count, inserted_count = self._flush_batch(
+                    batch,
+                    processed_count,
+                    inserted_count,
+                    progress_callback,
+                )
             entry = reader.get_next()
 
             if not entry:
                 break
 
-            batch.append(self._entry_to_event(entry))
-            processed_count += 1
+            try:
+                batch.append(self._entry_to_event(entry))
+            except (KeyError, TypeError, ValueError) as exc:
+                self.logger.warning("Skipping malformed journal entry: %s", exc)
+                continue
 
             if len(batch) >= self.batch_size:
-                committed_count = len(batch)
-                inserted_count += self.database.store_events(batch)
-                batch.clear()
+                processed_count, inserted_count = self._flush_batch(
+                    batch,
+                    processed_count,
+                    inserted_count,
+                    progress_callback,
+                )
 
-                if progress_callback is not None:
-                    progress_callback(processed_count, inserted_count)
-
-        if batch:
-            inserted_count += self.database.store_events(batch)
-
-            if progress_callback is not None:
-                progress_callback(processed_count, inserted_count)
+        processed_count, inserted_count = self._flush_batch(
+            batch,
+            processed_count,
+            inserted_count,
+            progress_callback,
+        )
 
         return inserted_count
 
@@ -314,16 +345,31 @@ class JournalCollector:
         prefetched = self._position_reader(reader)
 
         if prefetched is not None:
-            batch.append(self._entry_to_event(prefetched))
+            try:
+                batch.append(self._entry_to_event(prefetched))
+            except (KeyError, TypeError, ValueError) as exc:
+                self.logger.warning("Skipping malformed journal entry: %s", exc)
 
         while not stop_event.is_set():
+            if len(batch) >= self.batch_size:
+                processed_count, inserted_count = self._flush_batch(
+                    batch,
+                    processed_count,
+                    inserted_count,
+                    progress_callback,
+                )
+
             while not stop_event.is_set():
                 entry = reader.get_next()
 
                 if not entry:
                     break
 
-                batch.append(self._entry_to_event(entry))
+                try:
+                    batch.append(self._entry_to_event(entry))
+                except (KeyError, TypeError, ValueError) as exc:
+                    self.logger.warning("Skipping malformed journal entry: %s", exc)
+                    continue
 
                 if len(batch) >= self.batch_size:
                     processed_count, inserted_count = self._flush_batch(

@@ -168,6 +168,33 @@ class EventQueryServiceTests(unittest.TestCase):
             [(2_000_000, 2)],
         )
 
+        # include_raw_fields=False omits raw_fields completely.
+        slim = self.queries.query_events(limit=1, include_raw_fields=False)
+        self.assertNotIn("raw_fields", slim[0])
+        self.assertNotIn("raw_fields_json", slim[0])
+
+        # Internal diagnostics keys are separated from real collectors.
+        with self.db._lock:
+            self.db._connection.execute(
+                "INSERT INTO collector_state (collector_name, last_cursor, updated_at_us) VALUES (?, ?, ?)",
+                ("diagnostics.engine", "10", 123),
+            )
+        stats = self.queries.get_storage_stats()
+        collector_names = [c["collector_name"] for c in stats["collectors"]]
+        internal_names = [c["collector_name"] for c in stats["internal_state"]]
+        self.assertNotIn("diagnostics.engine", collector_names)
+        self.assertIn("diagnostics.engine", internal_names)
+
+        # Validation bounds on aggregations.
+        with self.assertRaises(ValueError):
+            self.queries.get_distinct_units(limit=0)
+        with self.assertRaises(ValueError):
+            self.queries.get_distinct_boots(limit=0)
+        with self.assertRaises(ValueError):
+            self.queries.get_top_error_units(max_priority=9)
+        with self.assertRaises(ValueError):
+            self.queries.get_event_rate_buckets(0, 10, max_priority=8)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,27 @@ from helix.storage.alerts import AlertMatch
 
 MICROSECONDS_PER_SECOND = 1_000_000
 
+_TEMPLATE_UNIT_RE = re.compile(r"^([^@]+@).+(\.[a-z]+)$")
+
+
+def normalize_unit(unit: str | None) -> str | None:
+    """Collapse systemd template instance IDs (e.g., foo@10.0.0.1.service -> foo@.service)."""
+    if not unit:
+        return unit
+    return _TEMPLATE_UNIT_RE.sub(r"\1\2", unit)
+
+
+def _prune_stale_history(
+    history: dict[str, deque[int]],
+    now_ts: int,
+    window_us: int,
+) -> None:
+    """Drop keys whose newest recorded timestamp has fallen outside the window."""
+    cutoff = now_ts - window_us
+    stale = [key for key, timestamps in history.items() if not timestamps or timestamps[-1] < cutoff]
+    for key in stale:
+        del history[key]
+
 
 class DiagnosticRule(Protocol):
     """Interface for a rule that evaluates normalized event dicts."""
@@ -77,7 +98,7 @@ class KernelHardwareRule:
                     title=title,
                     summary=message[:300],
                     timestamp_us=event["timestamp_us"],
-                    unit=unit or "kernel",
+                    unit=normalize_unit(unit) or "kernel",
                     sample_event_id=event.get("id"),
                 )
 
@@ -109,19 +130,30 @@ class ServiceCrashLoopRule:
         self._history: dict[str, deque[int]] = defaultdict(deque)
 
     def evaluate(self, event: Mapping[str, Any]) -> AlertMatch | None:
-        unit = event.get("unit")
+        raw_unit = event.get("unit")
         message = event.get("message") or ""
 
-        if not unit or not self._FAILURE_PATTERN.search(message):
+        if not raw_unit or not self._FAILURE_PATTERN.search(message):
             return None
 
+        unit = normalize_unit(raw_unit)
+        assert unit is not None
         ts = event["timestamp_us"]
-        window = self._history[unit]
-        window.append(ts)
-
         cutoff = ts - self.window_us
-        while window and window[0] < cutoff:
-            window.popleft()
+        if len(self._history) > 256:
+            _prune_stale_history(self._history, ts, self.window_us)
+
+        window = self._history[unit]
+        if window and ts < window[-1]:
+            # Keep history sorted if timestamps arrive slightly out of order.
+            window.append(ts)
+            sorted_ts = sorted(t for t in window if t >= cutoff)
+            window.clear()
+            window.extend(sorted_ts)
+        else:
+            window.append(ts)
+            while window and window[0] < cutoff:
+                window.popleft()
 
         if len(window) >= self.threshold:
             return AlertMatch(
@@ -170,14 +202,23 @@ class AuthFailureRule:
         if not self._AUTH_PATTERN.search(message):
             return None
 
-        source_key = event.get("unit") or event.get("comm") or "auth"
+        raw_key = event.get("unit") or event.get("comm") or "auth"
+        source_key = normalize_unit(raw_key) or "auth"
         ts = event["timestamp_us"]
-        window = self._history[source_key]
-        window.append(ts)
-
         cutoff = ts - self.window_us
-        while window and window[0] < cutoff:
-            window.popleft()
+        if len(self._history) > 256:
+            _prune_stale_history(self._history, ts, self.window_us)
+
+        window = self._history[source_key]
+        if window and ts < window[-1]:
+            window.append(ts)
+            sorted_ts = sorted(t for t in window if t >= cutoff)
+            window.clear()
+            window.extend(sorted_ts)
+        else:
+            window.append(ts)
+            while window and window[0] < cutoff:
+                window.popleft()
 
         if len(window) >= self.threshold:
             return AlertMatch(
@@ -207,13 +248,9 @@ class HighSeverityRule:
             raise ValueError("max_priority must be between 0 and 7")
         self.max_priority = max_priority
 
-    _TEMPLATE_UNIT_RE = re.compile(r"^([^@]+@)[^.]*(\.[a-z]+)$")
-    
     def _normalize_unit(self, unit: str | None) -> str | None:
         """Collapse systemd template instance IDs (e.g., foo@1234.service -> foo@.service)."""
-        if not unit:
-            return unit
-        return self._TEMPLATE_UNIT_RE.sub(r"\1\2", unit)
+        return normalize_unit(unit)
 
     def evaluate(self, event: Mapping[str, Any]) -> AlertMatch | None:
         priority = event.get("priority")

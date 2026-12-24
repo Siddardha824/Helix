@@ -36,3 +36,6 @@ wheels/
 # OS metadata
 .DS_Store
 Thumbs.db
+
+# Generated dumps
+codebase_dump.txt

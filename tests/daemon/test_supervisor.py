@@ -208,6 +208,14 @@ class DaemonSupervisorTests(unittest.TestCase):
 
             db.close.assert_not_called()
             self.assertFalse(supervisor.shutdown_complete)
+            with self.assertRaises(RuntimeError):
+                supervisor.run()
+
+    def test_status_reports_disabled_notifier_object(self):
+        notifier = MagicMock()
+        notifier.enabled = False
+        self.supervisor.notifier = notifier
+        self.assertFalse(self.supervisor._get_daemon_status()["daemon_notifications_enabled"])
 
 
 if __name__ == "__main__":

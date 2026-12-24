@@ -5,7 +5,7 @@ import os
 import socket
 from collections.abc import Callable
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 from time import monotonic
 from typing import Any
 
@@ -17,6 +17,15 @@ from helix.storage.queries import EventFilter, EventQueryService
 StatusProvider = Callable[[], dict[str, Any]]
 
 
+def _require_int(value: Any, name: str) -> int:
+    """Parse a strict integer parameter, rejecting booleans."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, not a boolean")
+    if isinstance(value, int):
+        return value
+    raise ValueError(f"{name} must be an integer")
+
+
 class IPCServer:
     """Unix domain socket server for GUI/CLI communication and live alerts."""
 
@@ -26,12 +35,17 @@ class IPCServer:
         alert_store: AlertStore,
         query_service: EventQueryService,
         status_provider: StatusProvider | None = None,
+        max_clients: int = 64,
         logger: logging.Logger | None = None,
     ) -> None:
+        if max_clients < 1:
+            raise ValueError("max_clients must be at least 1")
+
         self.socket_path = Path(socket_path)
         self.alert_store = alert_store
         self.query_service = query_service
         self.status_provider = status_provider
+        self.max_clients = max_clients
         self.logger = logger or logging.getLogger(__name__)
 
         self._stop_event = Event()
@@ -39,6 +53,8 @@ class IPCServer:
         self._server_socket: socket.socket | None = None
         self._accept_thread: Thread | None = None
         self._client_sockets: set[socket.socket] = set()
+        self._client_threads: set[Thread] = set()
+        self._client_write_locks: dict[socket.socket, Lock] = {}
         self._alert_subscribers: set[socket.socket] = set()
         self._started_at: float | None = None
 
@@ -84,17 +100,55 @@ class IPCServer:
                 break
 
             with self._lock:
+                if len(self._client_sockets) >= self.max_clients:
+                    self.logger.warning(
+                        "Rejecting IPC client: max_clients (%d) reached",
+                        self.max_clients,
+                    )
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    continue
                 self._client_sockets.add(conn)
+                self._client_write_locks[conn] = Lock()
 
-            client_thread = Thread(
-                target=self._handle_client,
-                args=(conn,),
-                name="helix-ipc-client",
-                daemon=True,
-            )
-            client_thread.start()
+                client_thread = Thread(
+                    target=self._handle_client,
+                    args=(conn,),
+                    name="helix-ipc-client",
+                    daemon=True,
+                )
+                self._client_threads.add(client_thread)
+                client_thread.start()
+
+    def _send_encoded(
+        self,
+        conn: socket.socket,
+        encoded: bytes,
+        lock_timeout: float | None = None,
+    ) -> bool:
+        with self._lock:
+            write_lock = self._client_write_locks.get(conn)
+        if write_lock is None:
+            return False
+
+        acquired = (
+            write_lock.acquire()
+            if lock_timeout is None
+            else write_lock.acquire(timeout=lock_timeout)
+        )
+        if not acquired:
+            return False
+
+        try:
+            conn.sendall(encoded)
+            return True
+        finally:
+            write_lock.release()
 
     def _handle_client(self, conn: socket.socket) -> None:
+        current = current_thread()
         try:
             conn.settimeout(1.0)
             with conn.makefile("rb") as reader:
@@ -109,6 +163,19 @@ class IPCServer:
                     if not line:
                         break
 
+                    if len(line) > MAX_MESSAGE_BYTES and not line.endswith(b"\n"):
+                        err = encode_message(
+                            {
+                                "ok": False,
+                                "error": "IPC message exceeds maximum allowed size",
+                            }
+                        )
+                        try:
+                            self._send_encoded(conn, err)
+                        except OSError:
+                            pass
+                        break
+
                     response = self._dispatch_line(conn, line)
                     try:
                         encoded = encode_message(response)
@@ -119,7 +186,8 @@ class IPCServer:
                         )
 
                     try:
-                        conn.sendall(encoded)
+                        if not self._send_encoded(conn, encoded):
+                            break
                     except OSError:
                         break
 
@@ -127,6 +195,8 @@ class IPCServer:
             with self._lock:
                 self._alert_subscribers.discard(conn)
                 self._client_sockets.discard(conn)
+                self._client_write_locks.pop(conn, None)
+                self._client_threads.discard(current)
             try:
                 conn.close()
             except OSError:
@@ -159,17 +229,17 @@ class IPCServer:
                     status=params.get("status"),
                     max_severity=params.get("max_severity"),
                     unit=params.get("unit"),
-                    limit=int(params.get("limit", 100)),
+                    limit=_require_int(params.get("limit", 100), "limit"),
                 )
                 return {"ok": True, "result": {"alerts": alerts}}
 
             if cmd == "acknowledge_alert":
-                alert_id = int(params["alert_id"])
+                alert_id = _require_int(params["alert_id"], "alert_id")
                 updated = self.alert_store.update_status(alert_id, "acknowledged")
                 return {"ok": True, "result": {"updated": updated}}
 
             if cmd == "resolve_alert":
-                alert_id = int(params["alert_id"])
+                alert_id = _require_int(params["alert_id"], "alert_id")
                 updated = self.alert_store.update_status(alert_id, "resolved")
                 return {"ok": True, "result": {"updated": updated}}
 
@@ -186,13 +256,11 @@ class IPCServer:
                 )
                 events = self.query_service.query_events(
                     filters=filters,
-                    limit=int(params.get("limit", 100)),
+                    limit=_require_int(params.get("limit", 100), "limit"),
                     before_id=params.get("before_id"),
                     after_id=params.get("after_id"),
+                    include_raw_fields=bool(params.get("include_raw_fields", True)),
                 )
-                if not params.get("include_raw_fields", True):
-                    for event in events:
-                        event.pop("raw_fields", None)
                 return {"ok": True, "result": {"events": events}}
 
 
@@ -245,8 +313,11 @@ class IPCServer:
 
         for conn in subscribers:
             try:
-                conn.sendall(payload)
-                delivered += 1
+                if self._send_encoded(conn, payload, lock_timeout=0.2):
+                    delivered += 1
+                else:
+                    # Slow or disconnected subscriber; avoid stalling diagnostics.
+                    dead.append(conn)
             except OSError:
                 dead.append(conn)
 
@@ -267,9 +338,12 @@ class IPCServer:
             srv = self._server_socket
             self._server_socket = None
             clients = list(self._client_sockets)
+            client_threads = list(self._client_threads)
             self._client_sockets.clear()
             self._alert_subscribers.clear()
             thread = self._accept_thread
+
+        deadline = None if timeout is None else monotonic() + timeout
 
         if srv is not None:
             try:
@@ -288,7 +362,12 @@ class IPCServer:
                 pass
 
         if thread is not None:
-            thread.join(timeout=timeout)
+            remaining = None if deadline is None else max(0.0, deadline - monotonic())
+            thread.join(timeout=remaining)
+
+        for ct in client_threads:
+            remaining = None if deadline is None else max(0.0, deadline - monotonic())
+            ct.join(timeout=remaining)
 
         if self.socket_path.exists():
             try:
@@ -296,7 +375,9 @@ class IPCServer:
             except OSError:
                 pass
 
-        stopped = thread is None or not thread.is_alive()
+        accept_stopped = thread is None or not thread.is_alive()
+        clients_stopped = not any(ct.is_alive() for ct in client_threads)
+        stopped = accept_stopped and clients_stopped
         if stopped:
             self.logger.info("IPC server stopped")
         return stopped

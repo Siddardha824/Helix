@@ -2,17 +2,30 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from threading import Event, Lock, Thread
 from typing import Any
 
-from helix.diagnostics.rules import DiagnosticRule, default_rules
+from helix.diagnostics.rules import DiagnosticRule, default_rules, normalize_unit
 from helix.storage.alerts import AlertMatch, AlertStore
 from helix.storage.database import Database
 
 
 DIAGNOSTICS_CHECKPOINT_NAME = "diagnostics.engine"
 DIAGNOSTICS_MIN_TIMESTAMP_KEY = "diagnostics.min_timestamp_us"
+
+_UPSERT_STATE_SQL = """
+    INSERT INTO collector_state (
+        collector_name,
+        last_cursor,
+        updated_at_us
+    )
+    VALUES (?, ?, ?)
+    ON CONFLICT(collector_name)
+    DO UPDATE SET
+        last_cursor = excluded.last_cursor,
+        updated_at_us = excluded.updated_at_us
+"""
 
 # Callback invoked when a brand-new alert is created: (alert_id, match)
 AlertCallback = Callable[[int, AlertMatch], None]
@@ -26,11 +39,17 @@ class DiagnosticsEngine:
         alert_store: AlertStore,
         rules: Sequence[DiagnosticRule] | None = None,
         on_new_alert: AlertCallback | None = None,
+        ignored_units: Collection[str] = (),
         logger: logging.Logger | None = None,
     ) -> None:
         self.alert_store = alert_store
         self.rules = list(rules) if rules is not None else default_rules()
         self.on_new_alert = on_new_alert
+        self.ignored_units = frozenset(
+            normalized
+            for unit in ignored_units
+            if (normalized := normalize_unit(unit))
+        )
         self.logger = logger or logging.getLogger(__name__)
 
     def process_event(self, event: Mapping[str, Any]) -> int | None:
@@ -39,6 +58,11 @@ class DiagnosticsEngine:
 
         Returns the alert_id if a rule matched, otherwise None.
         """
+        if self.ignored_units:
+            unit = normalize_unit(event.get("unit"))
+            if unit in self.ignored_units:
+                return None
+
         for rule in self.rules:
             match = rule.evaluate(event)
             if match is None:
@@ -130,7 +154,8 @@ class DiagnosticsWorker:
         # On first run, skip both existing rows and historical backfill events
         # whose timestamps predate this daemon startup. Persist the cutoff so
         # restarts during initial backfill continue skipping historical rows.
-        self._min_timestamp_us = time.time_ns() // 1000
+        now_us = time.time_ns() // 1000
+        self._min_timestamp_us = now_us
 
         with self.database._lock:
             conn = self.database._connection
@@ -140,20 +165,8 @@ class DiagnosticsWorker:
                     "SELECT COALESCE(MAX(id), 0) AS max_id FROM events"
                 ).fetchone()
                 latest_id = int(row["max_id"])
-                now_us = time.time_ns() // 1000
                 conn.executemany(
-                    """
-                    INSERT INTO collector_state (
-                        collector_name,
-                        last_cursor,
-                        updated_at_us
-                    )
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(collector_name)
-                    DO UPDATE SET
-                        last_cursor = excluded.last_cursor,
-                        updated_at_us = excluded.updated_at_us
-                    """,
+                    _UPSERT_STATE_SQL,
                     [
                         (DIAGNOSTICS_CHECKPOINT_NAME, str(latest_id), now_us),
                         (
@@ -170,25 +183,13 @@ class DiagnosticsWorker:
                 raise
         return latest_id
 
-
     def _save_checkpoint_id(self, event_id: int) -> None:
         with self.database._lock:
             conn = self.database._connection
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
-                    """
-                    INSERT INTO collector_state (
-                        collector_name,
-                        last_cursor,
-                        updated_at_us
-                    )
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(collector_name)
-                    DO UPDATE SET
-                        last_cursor = excluded.last_cursor,
-                        updated_at_us = excluded.updated_at_us
-                    """,
+                    _UPSERT_STATE_SQL,
                     (
                         DIAGNOSTICS_CHECKPOINT_NAME,
                         str(event_id),
@@ -206,37 +207,59 @@ class DiagnosticsWorker:
         last_id = self._get_checkpoint_id()
 
         with self.database._lock:
-            rows = self.database._connection.execute(
-                """
-                SELECT id, source, event_type, timestamp_us, message,
-                       priority, boot_id, hostname, pid, uid, gid,
-                       comm, exe, unit
-                FROM events
-                WHERE id > ?
-                ORDER BY id ASC
-                LIMIT ?
-                """,
-                (last_id, self.batch_size),
-            ).fetchall()
+            conn = self.database._connection
+            if self._min_timestamp_us is not None:
+                bounds = conn.execute(
+                    """
+                    SELECT COUNT(*) AS count, MAX(id) AS max_id
+                    FROM (
+                        SELECT id
+                        FROM events
+                        WHERE id > ?
+                        ORDER BY id ASC
+                        LIMIT ?
+                    )
+                    """,
+                    (last_id, self.batch_size),
+                ).fetchone()
+                scanned = int(bounds["count"])
+                if scanned == 0:
+                    return 0
+                new_last_id = int(bounds["max_id"])
+                rows = conn.execute(
+                    """
+                    SELECT id, source, event_type, timestamp_us, message,
+                           priority, boot_id, hostname, pid, uid, gid,
+                           comm, exe, unit
+                    FROM events
+                    WHERE id > ? AND id <= ? AND timestamp_us >= ?
+                    ORDER BY id ASC
+                    """,
+                    (last_id, new_last_id, self._min_timestamp_us),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, source, event_type, timestamp_us, message,
+                           priority, boot_id, hostname, pid, uid, gid,
+                           comm, exe, unit
+                    FROM events
+                    WHERE id > ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (last_id, self.batch_size),
+                ).fetchall()
+                scanned = len(rows)
+                if scanned == 0:
+                    return 0
+                new_last_id = int(rows[-1]["id"])
 
-        if not rows:
-            return 0
+        if rows:
+            self.engine.process_events(dict(row) for row in rows)
 
-        events = [dict(row) for row in rows]
-        if self._min_timestamp_us is not None:
-            live_events = [
-                event
-                for event in events
-                if event["timestamp_us"] >= self._min_timestamp_us
-            ]
-        else:
-            live_events = events
-
-        if live_events:
-            self.engine.process_events(live_events)
-
-        self._save_checkpoint_id(events[-1]["id"])
-        return len(events)
+        self._save_checkpoint_id(new_last_id)
+        return scanned
 
 
     def start(self) -> None:

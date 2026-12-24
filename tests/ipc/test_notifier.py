@@ -154,6 +154,35 @@ class DesktopNotifierTests(unittest.TestCase):
         )
         self.assertTrue(no_unit.notify_alert(5, self._make_match(unit=None)))
         self.assertEqual(seen[0][-1], "Killed process 42 (python)")
+        self.assertIn("--", seen[0])
+        self.assertEqual(seen[0].index("--") + 2, len(seen[0]) - 1)
+
+    def test_cooldown_rejects_nonfinite_and_rolls_back_on_failure(self):
+        with self.assertRaises(ValueError):
+            DesktopNotifier(cooldown_seconds=float("nan"))
+        with self.assertRaises(ValueError):
+            DesktopNotifier(cooldown_seconds=float("inf"))
+
+        clock = FakeClock(100.0)
+        attempts = 0
+
+        def fail_once_then_succeed(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            nonlocal attempts
+            attempts += 1
+            code = 1 if attempts == 1 else 0
+            return subprocess.CompletedProcess(cmd, returncode=code, stdout="", stderr="err")
+
+        notifier = DesktopNotifier(
+            cooldown_seconds=60.0,
+            notify_binary="/usr/bin/notify-send",
+            runner=fail_once_then_succeed,
+            clock=clock,
+        )
+        match = self._make_match()
+        self.assertFalse(notifier.notify_alert(1, match))
+        # Failure rolled back cooldown so immediate retry succeeds.
+        self.assertTrue(notifier.notify_alert(1, match))
+        self.assertEqual(attempts, 2)
 
 
 if __name__ == "__main__":

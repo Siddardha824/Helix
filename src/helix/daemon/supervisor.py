@@ -85,6 +85,7 @@ class DaemonSupervisor:
 
         self._running = False
         self._shutdown_complete = False
+        self._shutdown_failed = False
 
     @property
     def running(self) -> bool:
@@ -109,7 +110,9 @@ class DaemonSupervisor:
             ),
             "retention_enabled": self.retention_worker is not None,
             "diagnostics_enabled": self.diagnostics_worker is not None,
-            "daemon_notifications_enabled": self.notifier is not None,
+            "daemon_notifications_enabled": bool(
+                self.notifier is not None and self.notifier.enabled
+            ),
         }
 
     def _handle_new_alert(self, alert_id: int, match: AlertMatch) -> None:
@@ -145,7 +148,7 @@ class DaemonSupervisor:
                 "Daemon supervisor is already running"
             )
 
-        if self._shutdown_complete:
+        if self._shutdown_complete or self._shutdown_failed:
             raise RuntimeError(
                 "Daemon supervisor cannot be restarted"
             )
@@ -241,15 +244,15 @@ class DaemonSupervisor:
 
         self.request_shutdown()
 
-        diagnostics_stopped = True
-        if self.diagnostics_worker is not None:
-            diagnostics_stopped = self.diagnostics_worker.stop(
-                timeout=self.shutdown_timeout
-            )
-
         collectors_stopped = True
         if self.collector_manager is not None:
             collectors_stopped = self.collector_manager.stop(
+                timeout=self.shutdown_timeout
+            )
+
+        diagnostics_stopped = True
+        if self.diagnostics_worker is not None:
+            diagnostics_stopped = self.diagnostics_worker.stop(
                 timeout=self.shutdown_timeout
             )
 
@@ -277,6 +280,7 @@ class DaemonSupervisor:
                 "closing it while components may still be using it."
             )
             self.signal_handler.restore()
+            self._shutdown_failed = True
             self._running = False
             return
 

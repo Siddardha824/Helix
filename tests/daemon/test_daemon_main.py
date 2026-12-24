@@ -141,6 +141,16 @@ class DaemonMainTests(unittest.TestCase):
                 "HELIX_DAEMON_NOTIFICATION_COOLDOWN": "-5",
             })
 
+        with self.assertRaises(ValueError):
+            get_daemon_notification_cooldown({
+                "HELIX_DAEMON_NOTIFICATION_COOLDOWN": "nan",
+            })
+
+        with self.assertRaises(ValueError):
+            get_daemon_notification_cooldown({
+                "HELIX_DAEMON_NOTIFICATION_COOLDOWN": "inf",
+            })
+
     @patch("helix.daemon.main.DaemonSupervisor")
     @patch("helix.daemon.main.configure_logging")
     @patch("helix.daemon.main.get_database_path")

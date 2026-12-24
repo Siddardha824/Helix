@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import sys
 from collections.abc import Mapping
@@ -105,9 +106,9 @@ def get_daemon_notification_cooldown(
     env = os.environ if environ is None else environ
     raw = env.get("HELIX_DAEMON_NOTIFICATION_COOLDOWN", "60").strip()
     cooldown = float(raw)
-    if cooldown < 0:
+    if not math.isfinite(cooldown) or cooldown < 0:
         raise ValueError(
-            "HELIX_DAEMON_NOTIFICATION_COOLDOWN cannot be negative"
+            "HELIX_DAEMON_NOTIFICATION_COOLDOWN must be finite and non-negative"
         )
     return cooldown
 
@@ -164,7 +165,7 @@ def main() -> int:
         retention_days = get_retention_days()
         enable_diagnostics = get_diagnostics_enabled()
         enable_ipc = get_ipc_enabled()
-        socket_path = get_socket_path()
+        socket_path = get_socket_path() if enable_ipc else None
         enable_daemon_notifications = get_daemon_notifications_enabled()
         daemon_notification_min_severity = (
             get_daemon_notification_min_severity()
@@ -181,10 +182,11 @@ def main() -> int:
     logger = logging.getLogger("helix")
 
     try:
-        database_path.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+        if str(database_path) != ":memory:":
+            database_path.parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
 
         logger.info(
             "Using database: %s",

@@ -252,6 +252,50 @@ class DiagnosticRuleTests(unittest.TestCase):
             ],
         )
 
+    def test_dotted_template_unit_normalization_and_crash_loop_pruning(self):
+        from helix.diagnostics.rules import normalize_unit
+
+        self.assertEqual(normalize_unit("ssh@10.0.0.1.service"), "ssh@.service")
+        self.assertEqual(normalize_unit("user@1000.service"), "user@.service")
+
+        rule = ServiceCrashLoopRule(threshold=3, window_seconds=60)
+        base = 1_000_000_000
+        # Distinct template instances aggregate into one crash loop.
+        self.assertIsNone(rule.evaluate({
+            "unit": "worker@1.service",
+            "timestamp_us": base + 5_000_000,
+            "message": "Failed with result 'exit-code'.",
+        }))
+        # Out-of-order earlier timestamp still counts inside window.
+        self.assertIsNone(rule.evaluate({
+            "unit": "worker@2.service",
+            "timestamp_us": base,
+            "message": "Failed with result 'exit-code'.",
+        }))
+        match = rule.evaluate({
+            "unit": "worker@3.service",
+            "timestamp_us": base + 10_000_000,
+            "message": "Failed with result 'exit-code'.",
+        })
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(match.unit, "worker@.service")
+
+        # Stale history entries are pruned once > 256 keys accumulate.
+        for i in range(270):
+            rule.evaluate({
+                "unit": f"ephemeral-{i}.service",
+                "timestamp_us": base,
+                "message": "Failed with result 'exit-code'.",
+            })
+        rule.evaluate({
+            "unit": "fresh.service",
+            "timestamp_us": base + 120_000_000,
+            "message": "Failed with result 'exit-code'.",
+        })
+        self.assertEqual(len(rule._history), 1)
+        self.assertIn("fresh.service", rule._history)
+
 
 class DiagnosticsWorkerTests(unittest.TestCase):
     def setUp(self):
@@ -285,6 +329,18 @@ class DiagnosticsWorkerTests(unittest.TestCase):
         # Duplicate match updates existing alert and does NOT invoke callback again.
         self.assertEqual(engine.process_event(event), 1)
         self.assertEqual(calls, [(1, "kernel.hardware")])
+
+        # Ignored units (including templated instances) produce no alerts.
+        quiet_engine = DiagnosticsEngine(
+            alert_store=self.store,
+            ignored_units={"user@.service"},
+        )
+        self.assertIsNone(quiet_engine.process_event({
+            "unit": "user@1000.service",
+            "priority": 2,
+            "timestamp_us": 2_000,
+            "message": "noisy failure",
+        }))
 
     def test_worker_processes_events_checkpoints_and_fires_callback(self):
         self.db.store_events([
